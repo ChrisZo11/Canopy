@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#0D1117"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#64D2FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="canopy-arch" x1="26" y1="30" x2="102" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64D2FF"/>
+      <stop offset="50%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#5E5CE6"/>
+    </linearGradient>
+    <linearGradient id="tile-a" x1="34" y1="54" x2="60" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64D2FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="tile-b" x1="68" y1="54" x2="94" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#5E5CE6" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer dark-glass squircle -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Subtle top glass sheen -->
+  <path d="M36 10H92C106.359 10 118 21.641 118 36V44C96 34 72 30 64 30C56 30 32 34 10 44V36C10 21.641 21.641 10 36 10Z" fill="#FFFFFF" fill-opacity="0.045"/>
+
+  <!-- Layered Canopy top bar / arch -->
+  <rect x="26" y="28" width="76" height="14" rx="7" fill="url(#canopy-arch)"/>
+  <rect x="26.5" y="28.5" width="75" height="13" rx="6.5" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1"/>
+
+  <!-- 2x2 translucent glass tiles beneath the canopy -->
+  <rect x="34" y="50" width="26" height="22" rx="6.5" fill="url(#tile-a)"/>
+  <rect x="68" y="50" width="26" height="22" rx="6.5" fill="url(#tile-b)"/>
+  <rect x="34" y="78" width="26" height="22" rx="6.5" fill="#5E5CE6" fill-opacity="0.82"/>
+  <rect x="68" y="78" width="26" height="22" rx="6.5" fill="#64D2FF" fill-opacity="0.82"/>
+
+  <!-- Crisp inner glass highlights on tiles -->
+  <rect x="34.5" y="50.5" width="25" height="21" rx="6" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1"/>
+  <rect x="68.5" y="50.5" width="25" height="21" rx="6" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1"/>
+  <rect x="34.5" y="78.5" width="25" height="21" rx="6" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+  <rect x="68.5" y="78.5" width="25" height="21" rx="6" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1"/>
+</svg>

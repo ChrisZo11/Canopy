@@ -173,6 +173,13 @@ pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Canopy")
+}
+
+fn legacy_app_data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     base.join("MacShell")
 }
 
@@ -184,6 +191,17 @@ pub fn load_or_create() -> Config {
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+    }
+
+    if !path.exists() {
+        let legacy_path = legacy_app_data_dir().join("config.json");
+        if legacy_path.exists() {
+            if let Err(e) = fs::copy(&legacy_path, &path) {
+                log::warn!("Failed to migrate legacy config from MacShell: {e}");
+            } else {
+                log::info!("Migrated legacy config from MacShell to Canopy");
+            }
+        }
     }
 
     if !path.exists() {

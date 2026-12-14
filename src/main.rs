@@ -95,7 +95,7 @@ thread_local! {
 fn init_logging() {
     let dir = config::app_data_dir();
     let _ = fs::create_dir_all(&dir);
-    let log_path = dir.join("macshell.log");
+    let log_path = dir.join("canopy.log");
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() > 1_048_576 {
             let _ = fs::write(&log_path, b"");
@@ -156,16 +156,16 @@ fn main() {
     );
 
     init_logging();
-    log::info!("MacShell starting");
+    log::info!("Canopy starting");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\MacShell.Instance")) };
+    let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\Canopy.Instance")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        log::warn!("Another MacShell instance is already running; exiting");
+        log::warn!("Another Canopy instance is already running; exiting");
         unsafe { CoUninitialize() };
         return;
     }
@@ -291,13 +291,13 @@ fn main() {
         }
         CoUninitialize();
     }
-    log::info!("MacShell exited cleanly");
+    log::info!("Canopy exited cleanly");
 }
 
 fn create_core_window() -> Result<HWND, String> {
     unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        let cls = w!("MacShellCoreWindow");
+        let cls = w!("CanopyCoreWindow");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(core_wndproc),
@@ -309,7 +309,7 @@ fn create_core_window() -> Result<HWND, String> {
         CreateWindowExW(
             Default::default(),
             cls,
-            w!("MacShell Core"),
+            w!("Canopy Core"),
             WS_POPUP,
             0,
             0,

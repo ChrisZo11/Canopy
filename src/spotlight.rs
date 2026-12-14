@@ -73,8 +73,8 @@ thread_local! {
 
 pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     let win = LayeredWindow::create(
-        w!("MacShellSpotlight"),
-        w!("MacShell Spotlight"),
+        w!("CanopySpotlight"),
+        w!("Canopy Spotlight"),
         true,
         Some(spotlight_wndproc),
     )?;

@@ -120,8 +120,8 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     }
 
     let win = LayeredWindow::create(
-        w!("MacShellMenuBar"),
-        w!("MacShell Menu Bar"),
+        w!("CanopyMenuBar"),
+        w!("Canopy Menu Bar"),
         false,
         Some(menubar_wndproc),
     )?;
@@ -353,9 +353,9 @@ pub fn open_context_menu_from_core() {
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_BLUETOOTH, w!("Bluetooth Settings…"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_SETTINGS, w!("System Settings…"));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, CTX_EDIT_CONFIG, w!("Edit MacShell Config"));
+        let _ = AppendMenuW(hmenu, MF_STRING, CTX_EDIT_CONFIG, w!("Edit Canopy Config"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_RELOAD_CONFIG, w!("Reload Config"));
-        let _ = AppendMenuW(hmenu, MF_STRING, CTX_QUIT, w!("Quit MacShell"));
+        let _ = AppendMenuW(hmenu, MF_STRING, CTX_QUIT, w!("Quit Canopy"));
 
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(

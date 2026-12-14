@@ -1,11 +1,11 @@
 [package]
-name = "macshell"
+name = "canopy"
 version = "0.1.2"
 edition = "2021"
-description = "A clean-room, single-process macOS-style desktop shell for Windows 11"
+description = "Canopy — a lightweight, native clear-glass desktop overlay for Windows 11, written in Rust on Win32"
 license = "MIT"
-repository = "https://github.com/ChrisZo11/MacShell"
-homepage = "https://github.com/ChrisZo11/MacShell"
+repository = "https://github.com/ChrisZo11/Canopy"
+homepage = "https://github.com/ChrisZo11/Canopy"
 readme = "README.md"
 keywords = ["windows", "macos", "dock", "menubar", "shell"]
 categories = ["os::windows-apis"]

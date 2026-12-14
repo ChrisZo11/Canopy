@@ -252,7 +252,7 @@ pub fn foreground_app_name() -> String {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == OUR_PID.load(Ordering::Acquire) {
-            return "MacShell".to_string();
+            return "Canopy".to_string();
         }
 
         let aumid = get_window_aumid(fg);

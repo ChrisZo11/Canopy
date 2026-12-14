@@ -39,8 +39,8 @@ thread_local! {
 
 pub fn init(_cfg: &Config) -> Result<(), String> {
     let win = LayeredWindow::create(
-        w!("MacShellSwitcher"),
-        w!("MacShell Switcher"),
+        w!("CanopySwitcher"),
+        w!("Canopy Switcher"),
         false,
         Some(switcher_wndproc),
     )?;

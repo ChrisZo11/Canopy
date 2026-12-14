@@ -41,9 +41,9 @@ function Save-Screenshot([string]$OutPath) {
     $bmp.Dispose()
 }
 
-$exe = Join-Path $PSScriptRoot "..\target\release\macshell.exe"
+$exe = Join-Path $PSScriptRoot "..\target\release\canopy.exe"
 if (-not (Test-Path $exe)) {
-    Write-Host "FAIL: macshell.exe not found at $exe"
+    Write-Host "FAIL: canopy.exe not found at $exe"
     exit 1
 }
 
@@ -65,9 +65,9 @@ try {
     }
     $tbHidden = $samples[1] -and $samples[2]
     if ($tbHidden) {
-        Write-Host "PASS: Taskbar is hidden while MacShell runs (samples=$($samples -join ','))"
+        Write-Host "PASS: Taskbar is hidden while Canopy runs (samples=$($samples -join ','))"
     } else {
-        Write-Host "FAIL: Taskbar is still visible while MacShell runs (samples=$($samples -join ','))"
+        Write-Host "FAIL: Taskbar is still visible while Canopy runs (samples=$($samples -join ','))"
         $allPass = $false
     }
 
@@ -92,11 +92,11 @@ if ($tbRestored) {
     $allPass = $false
 }
 
-$remaining = Get-Process -Name "macshell" -ErrorAction SilentlyContinue
+$remaining = Get-Process -Name "canopy" -ErrorAction SilentlyContinue
 if (-not $remaining) {
-    Write-Host "PASS: No macshell processes remain"
+    Write-Host "PASS: No canopy processes remain"
 } else {
-    Write-Host "FAIL: macshell processes still running"
+    Write-Host "FAIL: canopy processes still running"
     $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
     $allPass = $false
 }

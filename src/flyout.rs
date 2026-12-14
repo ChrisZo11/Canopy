@@ -117,8 +117,8 @@ thread_local! {
 
 pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     let win = LayeredWindow::create(
-        w!("MacShellFlyout"),
-        w!("MacShell Flyout"),
+        w!("CanopyFlyout"),
+        w!("Canopy Flyout"),
         true,
         Some(flyout_wndproc),
     )?;

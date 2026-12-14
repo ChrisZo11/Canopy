@@ -1,4 +1,4 @@
-# Spec: "MacShell": a personal macOS-style shell for Windows 11
+# Spec: "Canopy": a personal macOS-style shell for Windows 11
 
 > Working name. A clean-room rebuild of what **[Asteski/WinMac](https://github.com/Asteski/WinMac)** gives you, modelled on **[GodrezJr2/MacDock](https://github.com/GodrezJr2/MacDock)**: one native app instead of a pile of third-party tools.
 
@@ -44,7 +44,7 @@ dock (magnification, genie, bounce, badges), menu bar, Spotlight (Alt+Space), Cm
 **Goals**
 - A desktop that looks and behaves like macOS 26 on **this laptop**: 1920×1080, 100–125% scale, Ryzen 7 7435HS, RTX 2050, Windows 11 26H2.
 - One user-mode process plus a reversible "tweaks" script. No kernel drivers, no patching of system files.
-- **Fully reversible.** If MacShell crashes or quits, the Windows taskbar always comes back and every tweak has an undo.
+- **Fully reversible.** If Canopy crashes or quits, the Windows taskbar always comes back and every tweak has an undo.
 - Light on resources: under 150 MB RAM and under 1% of one core when idle.
 
 **Non-goals**
@@ -58,7 +58,7 @@ dock (magnification, genie, bounce, badges), menu bar, Spotlight (Alt+Space), Cm
 
 ```mermaid
 flowchart TD
-    subgraph P["macshell.exe (one process)"]
+    subgraph P["canopy.exe (one process)"]
         Core["Core: config, theme, event bus, crash guard"]
         Dock["Dock"]
         Bar["Menu bar + Apple menu"]
@@ -84,7 +84,7 @@ flowchart TD
 | Live glass | Windows Graphics Capture | Windows has no real blur behind layered windows |
 | Hooks | `SetWindowsHookEx` LL keyboard/mouse on dedicated threads | Alt+Tab, Win key, genie trigger |
 | Window tracking | `SetWinEventHook` (create, destroy, foreground, minimize, name change) | Event-driven, no polling |
-| Config | `%APPDATA%\MacShell\config.json` (serde), hot-reloaded | |
+| Config | `%APPDATA%\Canopy\config.json` (serde), hot-reloaded | |
 | Tweaks | PowerShell 7 script with a JSON *undo manifest* | Easy to read and to revert |
 
 **Crash guard (required):** a `panic` hook, `SetUnhandledExceptionFilter` and a console-close handler all run `restore_taskbar()` and re-enable Windows' minimize animation. A separate watchdog does the same if the main process disappears.
@@ -96,7 +96,7 @@ flowchart TD
 Each module lists **behaviour**, **how (the Windows APIs)** and **done when** (acceptance criteria). Priority: **P0** = MVP, **P1** = next, **P2** = nice to have.
 
 ### 4.1 Taskbar takeover: P0
-- **Behaviour:** hide the Windows taskbar on all monitors while MacShell runs; reserve screen space for the menu bar and dock.
+- **Behaviour:** hide the Windows taskbar on all monitors while Canopy runs; reserve screen space for the menu bar and dock.
 - **How:** `FindWindow("Shell_TrayWnd")` / `Shell_SecondaryTrayWnd` → `ShowWindow(SW_HIDE)`; register the menu bar and dock as AppBars (`SHAppBarMessage ABM_NEW/ABM_SETPOS`) so maximized windows respect them. Re-hide when `TaskbarCreated` is broadcast (Explorer restarted).
 - **Done when:** maximized windows sit between the menu bar and the dock; killing the process from Task Manager brings the taskbar back within 2 s (watchdog).
 
@@ -169,7 +169,7 @@ Clock, calendar, battery, weather (open-meteo.com, no API key), CPU/RAM. Pinned 
 
 ## 5. Tweaks script (`tweaks.ps1 apply|undo`): P0
 
-Each change first saves the previous value to `%APPDATA%\MacShell\undo.json`. `undo` restores exactly those values.
+Each change first saves the previous value to `%APPDATA%\Canopy\undo.json`. `undo` restores exactly those values.
 
 | Tweak | How |
 |---|---|
@@ -186,7 +186,7 @@ Each change first saves the previous value to `%APPDATA%\MacShell\undo.json`. `u
 | Wallpaper | Set a macOS-style wallpaper you own |
 
 > [!WARNING]
-> Make a restore point before the first `apply`: `Checkpoint-Computer -Description "Pre-MacShell"` (admin). The HKLM tweaks need admin; MacShell itself runs as a normal user.
+> Make a restore point before the first `apply`: `Checkpoint-Computer -Description "Pre-Canopy"` (admin). The HKLM tweaks need admin; Canopy itself runs as a normal user.
 
 ---
 

@@ -39,6 +39,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
+name = "canopy"
+version = "0.1.2"
+dependencies = [
+ "fontdue",
+ "fuzzy-matcher",
+ "log",
+ "meval",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "urlencoding",
+ "windows",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,21 +162,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "macshell"
-version = "0.1.2"
-dependencies = [
- "fontdue",
- "fuzzy-matcher",
- "log",
- "meval",
- "serde",
- "serde_json",
- "tiny-skia",
- "urlencoding",
- "windows",
-]
 
 [[package]]
 name = "memchr"

@@ -292,7 +292,7 @@ unsafe fn restore_taskbars_state_and_show(prev_state: u32) {
     }
 }
 
-/// Restores only the Windows taskbar visibility/autohide state, keeping MacShell's AppBars registered.
+/// Restores only the Windows taskbar visibility/autohide state, keeping Canopy's AppBars registered.
 pub fn restore_taskbar_only() {
     HIDE_ENABLED.store(false, Ordering::Release);
     if !RESTORE_NEEDED.swap(false, Ordering::SeqCst) {

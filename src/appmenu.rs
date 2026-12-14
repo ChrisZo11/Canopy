@@ -144,7 +144,7 @@ pub fn show(
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_SPOTLIGHT, w!("Spotlight Search"));
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_APP, w!("App Help\tF1"));
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_EDIT_CFG, w!("Edit MacShell Config"));
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_EDIT_CFG, w!("Edit Canopy Config"));
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_ABOUT, w!("About This PC"));
             }
         }

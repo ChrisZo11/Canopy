@@ -113,7 +113,7 @@ pub fn init(core_hwnd: HWND) -> Result<(), String> {
         let proxy_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             tray_cls,
-            w!("MacShell Systray Proxy"),
+            w!("Canopy Systray Proxy"),
             WS_POPUP,
             0,
             0,

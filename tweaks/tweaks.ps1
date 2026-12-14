@@ -16,9 +16,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$AppDataDir = Join-Path $env:APPDATA "MacShell"
+$AppDataDir = Join-Path $env:APPDATA "Canopy"
 $UndoPath = Join-Path $AppDataDir "undo.json"
-$BlankIcoPath = Join-Path $env:ProgramData "MacShell\blank.ico"
+$BlankIcoPath = Join-Path $env:ProgramData "Canopy\blank.ico"
 $ProfileSrcPath = Join-Path $PSScriptRoot "profile.ps1"
 
 function Test-IsAdmin {
@@ -65,7 +65,7 @@ function Invoke-SpiSetCursors {
     Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public class MacShellSpi {
+public class CanopySpi {
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
 
@@ -73,12 +73,12 @@ public class MacShellSpi {
     public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
 }
 "@ -ErrorAction SilentlyContinue
-    [MacShellSpi]::SystemParametersInfo(0x0057, 0, [IntPtr]::Zero, 3) | Out-Null
+    [CanopySpi]::SystemParametersInfo(0x0057, 0, [IntPtr]::Zero, 3) | Out-Null
 }
 
 function Invoke-SpiSetWallpaper([string]$FilePath) {
     Invoke-SpiSetCursors
-    [MacShellSpi]::SystemParametersInfo(0x0014, 0, $FilePath, 3) | Out-Null
+    [CanopySpi]::SystemParametersInfo(0x0014, 0, $FilePath, 3) | Out-Null
 }
 
 function Write-BlankIco([string]$OutPath) {
@@ -201,7 +201,7 @@ function Do-Status {
         $hasBlock = $false
         if (Test-Path $p) {
             $txt = Get-Content -Path $p -Raw -ErrorAction SilentlyContinue
-            if ($txt -match '# >>> MacShell >>>') { $hasBlock = $true }
+            if ($txt -match '# >>> (Canopy|MacShell) >>>') { $hasBlock = $true }
         }
         if ($hasBlock) {
             Write-Host "[APPLIED]     Profile block in $p"
@@ -220,10 +220,10 @@ function Do-Apply {
         if (-not $isAdmin) {
             Write-Warning "Skipping -RestorePoint (requires Administrator)."
         } elseif ($DryRun) {
-            Write-Host "[DryRun] Would create System Restore Point 'Pre-MacShell'"
+            Write-Host "[DryRun] Would create System Restore Point 'Pre-Canopy'"
         } else {
-            Checkpoint-Computer -Description "Pre-MacShell" -RestorePointType "MODIFY_SETTINGS"
-            Write-Host "Created System Restore Point 'Pre-MacShell'"
+            Checkpoint-Computer -Description "Pre-Canopy" -RestorePointType "MODIFY_SETTINGS"
+            Write-Host "Created System Restore Point 'Pre-Canopy'"
         }
     }
 
@@ -310,7 +310,7 @@ function Do-Apply {
     # 9: Terminal profile + execution policy
     if (Test-Path $ProfileSrcPath) {
         $profileBody = (Get-Content -Path $ProfileSrcPath -Raw -Encoding UTF8).TrimEnd()
-        $block = "# >>> MacShell >>>`r`n$profileBody`r`n# <<< MacShell <<<"
+        $block = "# >>> Canopy >>>`r`n$profileBody`r`n# <<< Canopy <<<"
         $docs = [Environment]::GetFolderPath('MyDocuments')
         $targets = @(
             (Join-Path $docs "WindowsPowerShell\Microsoft.PowerShell_profile.ps1"),
@@ -319,7 +319,7 @@ function Do-Apply {
 
         foreach ($tp in $targets) {
             if ($DryRun) {
-                Write-Host "[DryRun] Would insert MacShell block into $tp"
+                Write-Host "[DryRun] Would insert Canopy block into $tp"
                 continue
             }
             $dir = Split-Path -Parent $tp
@@ -342,7 +342,7 @@ function Do-Apply {
                 $existing = Get-Content -Path $tp -Raw -Encoding UTF8
                 if ($null -eq $existing) { $existing = "" }
             }
-            $pattern = '(?s)# >>> MacShell >>>.*?# <<< MacShell <<<'
+            $pattern = '(?s)# >>> (Canopy|MacShell) >>>.*?# <<< \1 <<<'
             if ($existing -match $pattern) {
                 $updated = [regex]::Replace($existing, $pattern, $block)
             } elseif ($existing.Trim().Length -gt 0) {
@@ -427,7 +427,7 @@ function Do-Undo {
                 } else {
                     $txt = Get-Content -Path $tp -Raw -Encoding UTF8
                     if ($txt) {
-                        $cleaned = [regex]::Replace($txt, '(?s)\r?\n?# >>> MacShell >>>.*?# <<< MacShell <<<\r?\n?', '')
+                        $cleaned = [regex]::Replace($txt, '(?s)\r?\n?# >>> (Canopy|MacShell) >>>.*?# <<< \1 <<<\r?\n?', '')
                         Set-Content -Path $tp -Value $cleaned -Encoding UTF8
                     }
                 }

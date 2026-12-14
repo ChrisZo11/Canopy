@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to MacShell will be documented in this file.
+All notable changes to Canopy will be documented in this file.
+
+## [Unreleased]
+
+### Changed
+- **Rebranded from MacShell to Canopy:** Renamed binary (`canopy.exe`), Windows installer (`Canopy-Setup.exe`), app data directory (`%APPDATA%\Canopy` with automatic migration of legacy `%APPDATA%\MacShell\config.json`), window classes/menus, tweaks manifest/profile markers, and repository presentation (`assets/canopy-logo.svg` and redesigned `README.md`).
 
 ## [0.1.2] - 2026-12-14
 

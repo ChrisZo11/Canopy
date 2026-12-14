@@ -42,7 +42,7 @@ impl TrayIcon {
                 hIcon: icon,
                 ..Default::default()
             };
-            let tip: Vec<u16> = OsStr::new("MacShell").encode_wide().chain(Some(0)).collect();
+            let tip: Vec<u16> = OsStr::new("Canopy").encode_wide().chain(Some(0)).collect();
             let len = tip.len().min(nid.szTip.len());
             nid.szTip[..len].copy_from_slice(&tip[..len]);
 
@@ -75,7 +75,7 @@ impl TrayIcon {
             };
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit MacShell"));
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit Canopy"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

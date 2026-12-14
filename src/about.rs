@@ -49,7 +49,7 @@ pub fn show(cfg: &Config, do_activate: bool) {
     ABOUT.with(|a| {
         if a.borrow().is_none() {
             if let Ok(win) = LayeredWindow::create(
-                w!("MacShellAbout"),
+                w!("CanopyAbout"),
                 w!("About This PC"),
                 true,
                 Some(about_wndproc),

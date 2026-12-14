@@ -32,7 +32,7 @@ const CMD_LOCK: usize = 3008;
 const CMD_LOGOUT: usize = 3009;
 const CMD_EDIT_CONFIG: usize = 3010;
 const CMD_RELOAD_CONFIG: usize = 3011;
-const CMD_QUIT_MACSHELL: usize = 3012;
+const CMD_QUIT_CANOPY: usize = 3012;
 const CMD_RECENT_BASE: usize = 3100;
 
 pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
@@ -85,8 +85,8 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
         if let Ok(sub_ms) = CreatePopupMenu() {
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config"));
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
-            let _ = AppendMenuW(sub_ms, MF_STRING, CMD_QUIT_MACSHELL, w!("Quit MacShell"));
-            let _ = AppendMenuW(hmenu, MF_POPUP, sub_ms.0 as usize, w!("MacShell"));
+            let _ = AppendMenuW(sub_ms, MF_STRING, CMD_QUIT_CANOPY, w!("Quit Canopy"));
+            let _ = AppendMenuW(hmenu, MF_POPUP, sub_ms.0 as usize, w!("Canopy"));
         }
 
         let _ = SetForegroundWindow(menu_hwnd);
@@ -149,7 +149,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
             CMD_RELOAD_CONFIG => {
                 let _ = PostMessageW(core_hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
             }
-            CMD_QUIT_MACSHELL => {
+            CMD_QUIT_CANOPY => {
                 let _ = PostMessageW(core_hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
             }
             _ => {}

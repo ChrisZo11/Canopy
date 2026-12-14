@@ -102,7 +102,7 @@ fn ensure_created() {
         let Ok(hinst) = GetModuleHandleW(None) else {
             return;
         };
-        let cls = w!("MacShellForceQuit");
+        let cls = w!("CanopyForceQuit");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,

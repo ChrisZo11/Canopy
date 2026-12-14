@@ -55,18 +55,18 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-          & $iscc "/DMyAppVersion=$ver" "installer\macshell.iss"
+          & $iscc "/DMyAppVersion=$ver" "installer\canopy.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
 
       - name: Stage release artifacts and checksums
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          Copy-Item "target\release\macshell.exe" "dist\macshell.exe" -Force
-          if (-not (Test-Path "dist\macshell.exe")) { throw "Missing dist\macshell.exe" }
-          if (-not (Test-Path "dist\MacShell-Setup.exe")) { throw "Missing dist\MacShell-Setup.exe" }
+          Copy-Item "target\release\canopy.exe" "dist\canopy.exe" -Force
+          if (-not (Test-Path "dist\canopy.exe")) { throw "Missing dist\canopy.exe" }
+          if (-not (Test-Path "dist\Canopy-Setup.exe")) { throw "Missing dist\Canopy-Setup.exe" }
 
-          $hashes = @("MacShell-Setup.exe", "macshell.exe") | ForEach-Object {
+          $hashes = @("Canopy-Setup.exe", "canopy.exe") | ForEach-Object {
             $h = (Get-FileHash -Path "dist\$_" -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $_"
           }
@@ -82,17 +82,17 @@ jobs:
 
             Choose whichever format you prefer:
 
-            - **`MacShell-Setup.exe`** — 1-click Windows installer (per-user install, Start Menu shortcuts, optional launch at Windows startup, clean uninstaller).
-            - **`macshell.exe`** — Standalone portable executable (~1.3 MB, zero runtime dependencies — download and double-click).
+            - **`Canopy-Setup.exe`** — 1-click Windows installer (per-user install, Start Menu shortcuts, optional launch at Windows startup, clean uninstaller).
+            - **`canopy.exe`** — Standalone portable executable (~1.3 MB, zero runtime dependencies — download and double-click).
 
             > **Requirements:** Windows 11 (64-bit). Because releases are not yet Authenticode-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** → **Run anyway**.
 
             ### Emergency Recovery
-            If MacShell ever exits unexpectedly while the taskbar is hidden, press **`Ctrl+Alt+Shift+Q`** or run:
+            If Canopy ever exits unexpectedly while the taskbar is hidden, press **`Ctrl+Alt+Shift+Q`** or run:
             ```powershell
-            macshell.exe --restore
+            canopy.exe --restore
             ```
           files: |
-            dist/MacShell-Setup.exe
-            dist/macshell.exe
+            dist/Canopy-Setup.exe
+            dist/canopy.exe
             dist/SHA256SUMS.txt

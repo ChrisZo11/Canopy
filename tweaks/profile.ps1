@@ -1,4 +1,4 @@
-# MacShell PowerShell profile helpers (compatible with PowerShell 5.1 and 7+)
+# Canopy PowerShell profile helpers (compatible with PowerShell 5.1 and 7+)
 
 Remove-Item Alias:ls -Force -ErrorAction SilentlyContinue
 

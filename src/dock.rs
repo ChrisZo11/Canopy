@@ -174,12 +174,12 @@ fn commit_config_change(cfg: Config, update_appbar: bool) {
 
 pub fn init(cfg: &Config) -> Result<(), String> {
     let win = LayeredWindow::create(
-        w!("MacShellDock"),
-        w!("MacShell Dock"),
+        w!("CanopyDock"),
+        w!("Canopy Dock"),
         false,
         Some(dock_wndproc),
     )?;
-    let ghost = match LayeredWindow::create_overlay(w!("MacShellDockGhost"), w!("MacShell Dock Ghost")) {
+    let ghost = match LayeredWindow::create_overlay(w!("CanopyDockGhost"), w!("Canopy Dock Ghost")) {
         Ok(g) => Some(g),
         Err(e) => {
             log::warn!("Failed to create dock drag ghost overlay: {e}");
