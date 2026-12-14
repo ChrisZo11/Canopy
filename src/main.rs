@@ -1,0 +1,401 @@
+#![windows_subsystem = "windows"]
+
+mod activate;
+mod config;
+mod crash;
+mod dock;
+mod frameclock;
+mod gfx;
+mod logger;
+mod msg;
+mod runtime;
+mod taskbar;
+mod theme;
+mod tracker;
+mod tray;
+mod watchdog;
+
+use crate::config::Config;
+use crate::msg::{
+    HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW,
+    TIMER_TRACKER_COALESCE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_TRAY,
+};
+use crate::tray::TrayIcon;
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, MSG, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+};
+
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+struct CoreState {
+    hwnd: HWND,
+    cfg: Config,
+    tray: TrayIcon,
+}
+
+thread_local! {
+    static CORE: RefCell<Option<CoreState>> = const { RefCell::new(None) };
+}
+
+fn init_logging() {
+    let dir = config::app_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let log_path = dir.join("macshell.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 1_048_576 {
+            let _ = fs::write(&log_path, b"");
+        }
+    }
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        logger::init(file);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    runtime::init_path();
+
+    if args.get(1).map(|s| s.as_str()) == Some("--restore") {
+        init_logging();
+        let restored = taskbar::restore_from_runtime_file();
+        log::info!("Manual --restore completed (restored={restored})");
+        return;
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("--watchdog") {
+        if let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) {
+            init_logging();
+            watchdog::run_watchdog(pid);
+        }
+        return;
+    }
+
+    init_logging();
+    log::info!("MacShell starting");
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\MacShell.Instance")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        log::warn!("Another MacShell instance is already running; exiting");
+        unsafe { CoUninitialize() };
+        return;
+    }
+
+    if runtime::load().dirty {
+        log::warn!("Found dirty runtime.json at startup; restoring taskbar first");
+        taskbar::restore_from_runtime_file();
+    }
+
+    let cfg = config::load_or_create();
+    crash::install();
+
+    let core_hwnd = match create_core_window() {
+        Ok(h) => h,
+        Err(e) => {
+            log::error!("Failed to create core window: {e}");
+            unsafe { CoUninitialize() };
+            return;
+        }
+    };
+
+    unsafe {
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Release,
+        );
+        let _ = RegisterHotKey(
+            core_hwnd,
+            HOTKEY_EMERGENCY_QUIT,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+            b'Q' as u32,
+        );
+        let _ = SetTimer(core_hwnd, TIMER_CONFIG_POLL, 2000, None);
+    }
+
+    let mut tray = TrayIcon::new(core_hwnd);
+    if !cfg.hide_taskbar {
+        tray.show();
+    }
+
+    CORE.with(|c| {
+        *c.borrow_mut() = Some(CoreState {
+            hwnd: core_hwnd,
+            cfg: cfg.clone(),
+            tray,
+        });
+    });
+
+    watchdog::spawn_self_watchdog();
+    tracker::install_hooks(core_hwnd);
+
+    if cfg.hide_taskbar {
+        taskbar::hide();
+    }
+
+    if let Err(e) = dock::init(&cfg) {
+        log::error!("Failed to initialize dock: {e}");
+    }
+    if cfg.hide_taskbar {
+        taskbar::rehide_only();
+        unsafe {
+            let _ = SetTimer(core_hwnd, TIMER_TASKBAR_RESHOW, 250, None);
+            let _ = SetTimer(core_hwnd, TIMER_TASKBAR_GUARD, 500, None);
+        }
+    }
+    frameclock::start(core_hwnd);
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Clean shutdown
+    frameclock::stop();
+    dock::destroy();
+    tracker::uninstall_hooks();
+    CORE.with(|c| {
+        if let Some(mut state) = c.borrow_mut().take() {
+            state.tray.remove();
+        }
+    });
+    taskbar::emergency_restore();
+
+    unsafe {
+        let _ = KillTimer(core_hwnd, TIMER_TASKBAR_GUARD);
+        let _ = UnregisterHotKey(core_hwnd, HOTKEY_EMERGENCY_QUIT);
+        if let Ok(h) = mutex_handle {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+        CoUninitialize();
+    }
+    log::info!("MacShell exited cleanly");
+}
+
+fn create_core_window() -> Result<HWND, String> {
+    unsafe {
+        let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let cls = w!("MacShellCoreWindow");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(core_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        CreateWindowExW(
+            Default::default(),
+            cls,
+            w!("MacShell Core"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW core failed: {e}"))
+    }
+}
+
+enum CoreAction {
+    None,
+    ShowTrayMenu,
+    ApplyConfig(Config),
+    Quit,
+}
+
+unsafe extern "system" fn core_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let tb_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if tb_created != 0 && msg == tb_created {
+        let hide = CORE
+            .with(|c| c.borrow().as_ref().map(|s| s.cfg.hide_taskbar).unwrap_or(false));
+        if hide {
+            taskbar::rehide_only();
+        }
+        dock::reregister_appbar();
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_CONFIG_POLL => {
+                    if let Some(new_cfg) = config::poll_reload() {
+                        log::info!("Config reloaded from disk");
+                        apply_new_config(new_cfg);
+                    }
+                }
+                TIMER_TASKBAR_RESHOW => {
+                    if !taskbar::is_start_or_search_foreground() {
+                        let _ = KillTimer(hwnd, TIMER_TASKBAR_RESHOW);
+                        taskbar::rehide_only();
+                    }
+                }
+                TIMER_TASKBAR_GUARD => {
+                    if taskbar::is_hide_enabled() && !taskbar::is_start_or_search_foreground() {
+                        taskbar::rehide_only();
+                    }
+                }
+                TIMER_TRACKER_COALESCE => {
+                    let _ = KillTimer(hwnd, TIMER_TRACKER_COALESCE);
+                    tracker::rebuild();
+                    dock::on_windows_changed();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_EMERGENCY_QUIT {
+                log::info!("Emergency quit hotkey pressed");
+                let _ = PostMessageW(hwnd, WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 as u32) & 0xFFFF;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+                let action = CORE.with(|c| {
+                    if let Ok(guard) = c.try_borrow() {
+                        if guard.is_some() {
+                            return CoreAction::ShowTrayMenu;
+                        }
+                    }
+                    CoreAction::None
+                });
+                if matches!(action, CoreAction::ShowTrayMenu) {
+                    CORE.with(|c| {
+                        if let Ok(guard) = c.try_borrow() {
+                            if let Some(s) = guard.as_ref() {
+                                s.tray.handle_menu();
+                            }
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_RELOAD_CONFIG => {
+            let new_cfg = config::load_or_create();
+            apply_new_config(new_cfg);
+            LRESULT(0)
+        }
+        WM_APP_FRAME => {
+            frameclock::mark_consumed();
+            let keep = dock::on_frame();
+            frameclock::set_animating(keep);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if lparam.0 != 0 {
+                let ptr = lparam.0 as *const u16;
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 64 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                if s == "ImmersiveColorSet" {
+                    log::info!("Theme setting changed");
+                    dock::on_theme_changed();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_QUIT | WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                taskbar::emergency_restore();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn apply_new_config(new_cfg: Config) {
+    let action = CORE.with(|c| {
+        let Ok(mut guard) = c.try_borrow_mut() else {
+            return CoreAction::None;
+        };
+        let Some(state) = guard.as_mut() else {
+            return CoreAction::None;
+        };
+        state.cfg = new_cfg.clone();
+        if new_cfg.hide_taskbar {
+            state.tray.remove();
+        } else {
+            state.tray.show();
+        }
+        CoreAction::ApplyConfig(new_cfg)
+    });
+
+    if let CoreAction::ApplyConfig(cfg) = action {
+        let core_hwnd = CORE.with(|c| c.borrow().as_ref().map(|s| s.hwnd));
+        if cfg.hide_taskbar {
+            taskbar::hide();
+            if let Some(h) = core_hwnd {
+                unsafe {
+                    let _ = SetTimer(h, TIMER_TASKBAR_GUARD, 500, None);
+                }
+            }
+        } else {
+            if let Some(h) = core_hwnd {
+                unsafe {
+                    let _ = KillTimer(h, TIMER_TASKBAR_GUARD);
+                }
+            }
+            taskbar::emergency_restore();
+        }
+        dock::apply_config(&cfg);
+    }
+}
+
+pub fn update_core_config(cfg: Config) {
+    CORE.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(s) = guard.as_mut() {
+                s.cfg = cfg;
+            }
+        }
+    });
+}
