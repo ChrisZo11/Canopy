@@ -97,3 +97,20 @@ pub fn current_palette(theme_cfg: &str) -> Palette {
         }
     }
 }
+
+/// Crisp opaque light/white palette for system popups (flyouts & Spotlight),
+/// matching the native white Win32 menu look regardless of Windows dark mode.
+pub fn light_popup_palette() -> Palette {
+    let accent = read_accent_color();
+    Palette {
+        is_dark: false,
+        surface: Color::from_rgba8(255, 255, 255, 245),
+        surface_solid: Color::from_rgba8(252, 252, 254, 255),
+        text: Color::from_rgba8(24, 24, 28, 255),
+        text_dim: Color::from_rgba8(104, 104, 114, 255),
+        border: Color::from_rgba8(0, 0, 0, 30),
+        accent,
+        pill_bg: Color::from_rgba8(252, 252, 254, 255),
+        pill_text: Color::from_rgba8(24, 24, 28, 255),
+    }
+}

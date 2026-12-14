@@ -1,18 +1,21 @@
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tiny_skia::{Color, Pixmap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontKind {
     Regular,
+    Medium,
     Bold,
     Icons,
 }
 
 struct FontSet {
     regular: Font,
+    medium: Font,
     bold: Font,
     icons: Option<Font>,
 }
@@ -32,9 +35,27 @@ struct CachedGlyph {
 static FONTS: OnceLock<FontSet> = OnceLock::new();
 static GLYPH_CACHE: OnceLock<Mutex<HashMap<GlyphKey, CachedGlyph>>> = OnceLock::new();
 
-fn load_font(paths: &[&str]) -> Option<Font> {
-    for p in paths {
-        if let Ok(bytes) = fs::read(p) {
+fn resolve_font_candidates(names: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let user_fonts = PathBuf::from(local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
+        for name in names {
+            out.push(user_fonts.join(name));
+        }
+    }
+    let sys_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    for name in names {
+        out.push(sys_fonts.join(name));
+    }
+    out
+}
+
+fn load_font(names: &[&str]) -> Option<Font> {
+    for p in resolve_font_candidates(names) {
+        if let Ok(bytes) = fs::read(&p) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
                 return Some(font);
             }
@@ -45,27 +66,34 @@ fn load_font(paths: &[&str]) -> Option<Font> {
 
 fn fonts() -> &'static FontSet {
     FONTS.get_or_init(|| {
-        let regular = load_font(&[
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ])
-        .expect("Failed to load regular system font");
+        let regular = load_font(&["Geist-Regular.ttf", "segoeui.ttf", "arial.ttf"])
+            .expect("Failed to load regular system font");
 
-        let bold = load_font(&[
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
+        let medium = load_font(&[
+            "Geist-Medium.ttf",
+            "Geist-Regular.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
         ])
         .unwrap_or_else(|| {
-            load_font(&[r"C:\Windows\Fonts\segoeui.ttf"]).expect("Failed to load fallback font")
+            load_font(&["segoeui.ttf", "arial.ttf"]).expect("Failed to load fallback font")
         });
 
-        let icons = load_font(&[
-            r"C:\Windows\Fonts\SegoeIcons.ttf",
-            r"C:\Windows\Fonts\segmdl2.ttf",
-        ]);
+        let bold = load_font(&[
+            "Geist-SemiBold.ttf",
+            "Geist-Bold.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
+        ])
+        .unwrap_or_else(|| {
+            load_font(&["segoeui.ttf", "arial.ttf"]).expect("Failed to load fallback font")
+        });
+
+        let icons = load_font(&["SegoeIcons.ttf", "segmdl2.ttf"]);
 
         FontSet {
             regular,
+            medium,
             bold,
             icons,
         }
@@ -76,6 +104,7 @@ fn font_for(kind: FontKind) -> &'static Font {
     let fs = fonts();
     match kind {
         FontKind::Regular => &fs.regular,
+        FontKind::Medium => &fs.medium,
         FontKind::Bold => &fs.bold,
         FontKind::Icons => fs.icons.as_ref().unwrap_or(&fs.regular),
     }
@@ -182,6 +211,23 @@ pub fn draw_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, px: f32, kind:
     }
 
     pen_x - x
+}
+
+/// Draws text with a subtle drop shadow behind it, then returns the advance width.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_shadow(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    px: f32,
+    kind: FontKind,
+    color: Color,
+    shadow: Color,
+    dy: f32,
+) -> f32 {
+    let _ = draw_text(pixmap, text, x, y + dy, px, kind, shadow);
+    draw_text(pixmap, text, x, y, px, kind, color)
 }
 
 /// Truncates `text` with `…` so its rendered width fits within `max_width`.

@@ -2,6 +2,13 @@
 name = "macshell"
 version = "0.1.0"
 edition = "2021"
+description = "A clean-room, single-process macOS-style desktop shell for Windows 11"
+license = "MIT"
+repository = "https://github.com/ChrisZo11/MacShell"
+homepage = "https://github.com/ChrisZo11/MacShell"
+readme = "README.md"
+keywords = ["windows", "macos", "dock", "menubar", "shell"]
+categories = ["os::windows-apis"]
 
 [dependencies]
 windows = { version = "0.58", features = [
@@ -33,6 +40,22 @@ windows = { version = "0.58", features = [
     "Win32_System_Console",
     "Win32_System_Kernel",
     "Win32_Security",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Devices_Display",
+    "Win32_System_Wmi",
+    "Win32_System_IO",
+    "Win32_System_WinRT",
+    "Devices_Radios",
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
 ] }
 tiny-skia = "0.11"
 fontdue = "0.9"

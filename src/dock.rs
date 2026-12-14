@@ -2,8 +2,8 @@ use crate::activate;
 use crate::config::{self, Config};
 use crate::frameclock;
 use crate::gfx::icons;
-use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
-use crate::gfx::shapes::{circle, fill_path, rounded_rect, stroke_path};
+use crate::gfx::layered::{primary_monitor_info, LayeredWindow};
+use crate::gfx::shapes::{circle, draw_clear_glass_pill, fill_path, rounded_rect, stroke_path};
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
 use crate::msg::WM_APP_APPBAR;
 use crate::taskbar;
@@ -21,7 +21,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ESCAPE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -31,10 +32,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow,
-    PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, MA_NOACTIVATE, MF_SEPARATOR,
-    MF_STRING, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NULL, WM_RBUTTONUP,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 #[derive(Clone)]
@@ -49,11 +51,53 @@ struct DockItem {
     base_center_x: f32,
     cur_scale: f32,
     target_scale: f32,
+    offset_x: f32,
+    last_screen_cx: Option<f32>,
     hit_rect: [f32; 4], // x, y, w, h in pixmap coords
+}
+
+#[derive(Clone)]
+struct PressState {
+    item_id: String,
+    start_sx: i32,
+    start_sy: i32,
+    grab_offset_x: f32,
+    grab_offset_y: f32,
+}
+
+#[derive(Clone)]
+struct DragState {
+    source_id: String,
+    source_pinned_idx: Option<usize>,
+    source_running_key: Option<String>,
+    pin_entry: String,
+    label: String,
+    icon_path: String,
+    grab_offset_x: f32,
+    grab_offset_y: f32,
+    cur_sx: i32,
+    cur_sy: i32,
+    insert_slot: Option<usize>,
+    last_insert_slot: usize,
+    will_remove: bool,
+    gap_factor: f32,
+}
+
+struct LayoutResult {
+    bg_x: f32,
+    bg_y: f32,
+    bg_w: f32,
+    bg_h: f32,
+    divider_x: Option<f32>,
+    divider_alpha: f32,
+    pinned_origin_x: f32,
+    pinned_divider_boundary_x: f32,
+    slots: Vec<Option<[f32; 4]>>, // [x, y, sz, opacity]
 }
 
 struct DockState {
     win: LayeredWindow,
+    ghost: Option<LayeredWindow>,
     cfg: Config,
     palette: Palette,
     scale: f32,
@@ -69,7 +113,12 @@ struct DockState {
     mouse_inside: bool,
     tracking_leave: bool,
     mouse_x: f32,
+    mouse_y: f32,
     hovered_idx: Option<usize>,
+    pressed: Option<PressState>,
+    drag: Option<DragState>,
+    needs_render: bool,
+    suppress_next_rbuttonup: bool,
     lnk_cache: HashMap<String, String>,
     hidden_for_fullscreen: bool,
 }
@@ -99,12 +148,20 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         false,
         Some(dock_wndproc),
     )?;
+    let ghost = match LayeredWindow::create_overlay(w!("MacShellDockGhost"), w!("MacShell Dock Ghost")) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            log::warn!("Failed to create dock drag ghost overlay: {e}");
+            None
+        }
+    };
     let hwnd = win.hwnd;
     let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
     let palette = theme::current_palette(&cfg.theme);
 
     let mut state = DockState {
         win,
+        ghost,
         cfg: cfg.clone(),
         palette,
         scale,
@@ -120,7 +177,12 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         mouse_inside: false,
         tracking_leave: false,
         mouse_x: 0.0,
+        mouse_y: 0.0,
         hovered_idx: None,
+        pressed: None,
+        drag: None,
+        needs_render: false,
+        suppress_next_rbuttonup: false,
         lnk_cache: HashMap::new(),
         hidden_for_fullscreen: false,
     };
@@ -164,10 +226,8 @@ pub fn update_appbar_pos() {
     let params = DOCK.with(|d| {
         let guard = d.borrow();
         let s = guard.as_ref()?;
-        let icon = s.cfg.dock.icon_size as f32;
-        let pad = 8.0f32;
-        let margin = 6.0f32;
-        let bar_h = dip(icon + 2.0 * pad + margin, s.scale);
+        let (icon, _, _, pad_top, pad_bottom, _, margin) = s.base_metrics();
+        let bar_h = (icon + pad_top + pad_bottom + margin).round() as i32;
         let rc = RECT {
             left: s.mon_left,
             top: s.mon_top + s.mon_h - bar_h,
@@ -185,8 +245,13 @@ pub fn on_windows_changed() {
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
+                if s.drag.is_some() {
+                    return;
+                }
+                let (old_by_id, old_by_run) = s.capture_screen_positions();
                 s.rebuild_items();
                 s.recompute_geometry();
+                s.apply_flip_offsets(&old_by_id, &old_by_run);
                 s.render();
             }
         }
@@ -199,15 +264,25 @@ pub fn on_theme_changed() {
             if let Some(s) = guard.as_mut() {
                 s.palette = theme::current_palette(&s.cfg.theme);
                 s.render();
+                if s.drag.is_some() {
+                    s.render_ghost();
+                }
             }
         }
     });
 }
 
 pub fn apply_config(cfg: &Config) {
+    let mut hide_ghost: Option<HWND> = None;
+    let mut release_cap = false;
+
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
+                if s.drag.is_some() || s.pressed.is_some() {
+                    hide_ghost = s.cancel_drag_state();
+                    release_cap = true;
+                }
                 s.cfg = cfg.clone();
                 s.palette = theme::current_palette(&cfg.theme);
                 s.rebuild_items();
@@ -216,11 +291,26 @@ pub fn apply_config(cfg: &Config) {
             }
         }
     });
+
+    if let Some(gh) = hide_ghost {
+        unsafe {
+            let _ = ShowWindow(gh, SW_HIDE);
+        }
+    }
+    if release_cap {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     update_appbar_pos();
 }
 
 pub fn on_frame() -> bool {
-    DOCK.with(|d| {
+    let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+    let mut cancel_ghost: Option<HWND> = None;
+    let mut release_cap = false;
+
+    let keep = DOCK.with(|d| {
         let Ok(mut guard) = d.try_borrow_mut() else {
             return false;
         };
@@ -230,10 +320,33 @@ pub fn on_frame() -> bool {
         if s.items.is_empty() {
             return false;
         }
+        if esc_down && (s.drag.is_some() || s.pressed.is_some()) {
+            cancel_ghost = s.cancel_drag_state();
+            release_cap = true;
+        }
         let still_animating = s.step_animation();
-        s.render();
-        still_animating || s.mouse_inside
-    })
+        let drag_active = s.drag.is_some();
+        if still_animating || s.needs_render || drag_active {
+            s.render();
+            if drag_active {
+                s.render_ghost();
+            }
+        }
+        still_animating || drag_active
+    });
+
+    if let Some(gh) = cancel_ghost {
+        unsafe {
+            let _ = ShowWindow(gh, SW_HIDE);
+        }
+    }
+    if release_cap {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
+    keep
 }
 
 impl DockState {
@@ -273,16 +386,77 @@ impl DockState {
         false
     }
 
+    fn capture_screen_positions(&self) -> (HashMap<String, f32>, HashMap<String, f32>) {
+        let mut by_id = HashMap::new();
+        let mut by_run = HashMap::new();
+        for item in &self.items {
+            if let Some(cx) = item.last_screen_cx {
+                by_id.insert(item.id.clone(), cx);
+                if let Some(app) = &item.running {
+                    by_run.insert(app.key.clone(), cx);
+                }
+            }
+        }
+        (by_id, by_run)
+    }
+
+    fn apply_flip_offsets(
+        &mut self,
+        old_by_id: &HashMap<String, f32>,
+        old_by_run: &HashMap<String, f32>,
+    ) {
+        let layout = self.compute_slot_layout();
+        let max_off = (self.mon_w.max(640)) as f32;
+        for (i, item) in self.items.iter_mut().enumerate() {
+            let Some([sx, _, sz, _]) = layout.slots[i] else {
+                continue;
+            };
+            let new_screen_cx = self.win_x as f32 + sx + sz * 0.5;
+            let old_cx = old_by_id
+                .get(&item.id)
+                .copied()
+                .or_else(|| item.running.as_ref().and_then(|a| old_by_run.get(&a.key).copied()));
+            if let Some(old_x) = old_cx {
+                let current_visual_cx = old_x;
+                item.offset_x = (current_visual_cx - new_screen_cx).clamp(-max_off, max_off);
+            }
+        }
+    }
+
+    fn cancel_drag_state(&mut self) -> Option<HWND> {
+        self.pressed = None;
+        let ghost_hwnd = self.ghost.as_ref().map(|g| g.hwnd);
+        if let Some(drag) = self.drag.take() {
+            let (mut old_by_id, mut old_by_run) = self.capture_screen_positions();
+            let drop_cx = drag.cur_sx as f32 - drag.grab_offset_x;
+            old_by_id.insert(drag.source_id.clone(), drop_cx);
+            if let Some(rk) = &drag.source_running_key {
+                old_by_run.insert(rk.clone(), drop_cx);
+            }
+            self.apply_flip_offsets(&old_by_id, &old_by_run);
+            self.update_targets();
+            self.needs_render = true;
+            self.render();
+            return ghost_hwnd;
+        }
+        None
+    }
+
     fn rebuild_items(&mut self) {
-        let prev_scales: HashMap<String, f32> = self
-            .items
-            .iter()
-            .map(|it| (it.id.clone(), it.cur_scale))
-            .collect();
+        let mut prev_by_id: HashMap<String, (f32, f32, Option<f32>)> = HashMap::new();
+        let mut prev_by_run: HashMap<String, (f32, f32, Option<f32>)> = HashMap::new();
+        for it in &self.items {
+            let st = (it.cur_scale, it.offset_x, it.last_screen_cx);
+            prev_by_id.insert(it.id.clone(), st);
+            if let Some(app) = &it.running {
+                prev_by_run.insert(app.key.clone(), st);
+            }
+        }
 
         let running_apps = tracker::snapshot();
         let mut matched_app_indices = vec![false; running_apps.len()];
         let mut new_items = Vec::new();
+        let mut seen_pin_counts: HashMap<String, usize> = HashMap::new();
 
         let pinned_list = self.cfg.dock.pinned.clone();
         for (idx, pinned) in pinned_list.iter().enumerate() {
@@ -294,8 +468,21 @@ impl DockState {
                     break;
                 }
             }
-            let id = format!("pin:{idx}:{}", pinned.to_ascii_lowercase());
-            let cur = *prev_scales.get(&id).unwrap_or(&1.0);
+            let low = pinned.to_ascii_lowercase();
+            let count = seen_pin_counts.entry(low.clone()).or_insert(0);
+            *count += 1;
+            let id = if *count == 1 {
+                format!("pin:{low}")
+            } else {
+                format!("pin:{low}#{count}")
+            };
+
+            let (cur, off_x, last_cx) = prev_by_id
+                .get(&id)
+                .copied()
+                .or_else(|| matched.as_ref().and_then(|a| prev_by_run.get(&a.key).copied()))
+                .unwrap_or((1.0, 0.0, None));
+
             let label = matched
                 .as_ref()
                 .map(|a| a.name.clone())
@@ -321,6 +508,8 @@ impl DockState {
                 base_center_x: 0.0,
                 cur_scale: cur,
                 target_scale: 1.0,
+                offset_x: off_x,
+                last_screen_cx: last_cx,
                 hit_rect: [0.0; 4],
             });
         }
@@ -337,7 +526,11 @@ impl DockState {
                 .map(|u| format!(r"shell:AppsFolder\{u}"))
                 .unwrap_or_else(|| app.exe.clone());
             let id = format!("run:{}", app.key);
-            let cur = *prev_scales.get(&id).unwrap_or(&1.0);
+            let (cur, off_x, last_cx) = prev_by_id
+                .get(&id)
+                .copied()
+                .or_else(|| prev_by_run.get(&app.key).copied())
+                .unwrap_or((1.0, 0.0, None));
             new_items.push(DockItem {
                 id,
                 pinned_index: None,
@@ -349,6 +542,8 @@ impl DockState {
                 base_center_x: 0.0,
                 cur_scale: cur,
                 target_scale: 1.0,
+                offset_x: off_x,
+                last_screen_cx: last_cx,
                 hit_rect: [0.0; 4],
             });
             first_unpinned = false;
@@ -357,21 +552,23 @@ impl DockState {
         self.items = new_items;
     }
 
-    fn base_metrics(&self) -> (f32, f32, f32, f32, f32) {
+    fn base_metrics(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
         let icon = self.cfg.dock.icon_size as f32 * self.scale;
-        let gap = 6.0 * self.scale;
-        let pad = 8.0 * self.scale;
-        let div_w = 10.0 * self.scale;
-        let margin = 6.0 * self.scale;
-        (icon, gap, pad, div_w, margin)
+        let gap = 15.0 * self.scale;
+        let pad_x = 18.0 * self.scale;
+        let pad_top = 12.0 * self.scale;
+        let pad_bottom = 16.0 * self.scale;
+        let div_w = 4.0 * self.scale;
+        let margin = 8.0 * self.scale;
+        (icon, gap, pad_x, pad_top, pad_bottom, div_w, margin)
     }
 
     fn base_content_width(&self) -> f32 {
         if self.items.is_empty() {
             return 0.0;
         }
-        let (icon, gap, pad, div_w, _) = self.base_metrics();
-        let mut w = pad * 2.0;
+        let (icon, gap, pad_x, _, _, div_w, _) = self.base_metrics();
+        let mut w = pad_x * 2.0;
         for (i, item) in self.items.iter().enumerate() {
             if i > 0 {
                 w += gap;
@@ -396,7 +593,7 @@ impl DockState {
         let base_w = self.base_content_width().max(64.0 * scale);
         let win_w = (base_w * mag + 240.0 * scale).ceil() as i32;
         let win_w = win_w.min(mon_w);
-        let win_h = ((self.cfg.dock.icon_size as f32 * mag + 60.0) * scale).ceil() as i32;
+        let win_h = ((self.cfg.dock.icon_size as f32 * mag + 80.0) * scale).ceil() as i32;
 
         self.win_w = win_w.max(1);
         self.win_h = win_h.max(1);
@@ -404,7 +601,7 @@ impl DockState {
         self.win_y = mon_top + mon_h - self.win_h;
 
         // Compute unmagnified center X for each item inside window coords
-        let (icon, gap, _pad, div_w, _) = self.base_metrics();
+        let (icon, gap, _, _, _, div_w, _) = self.base_metrics();
         let mut pure_items_w = 0.0f32;
         for (i, item) in self.items.iter().enumerate() {
             if i > 0 {
@@ -430,11 +627,12 @@ impl DockState {
     }
 
     fn update_targets(&mut self) {
-        let (icon, _, _, _, _) = self.base_metrics();
+        let (icon, _, _, _, _, _, _) = self.base_metrics();
         let range = icon * 3.0;
         let mag = self.cfg.dock.magnify.max(1.0);
+        let allow_mag = self.drag.is_none() && self.mouse_inside && mag > 1.01;
         for item in &mut self.items {
-            if !self.mouse_inside || mag <= 1.01 {
+            if !allow_mag {
                 item.target_scale = 1.0;
             } else {
                 let d = (self.mouse_x - item.base_center_x).abs();
@@ -459,27 +657,157 @@ impl DockState {
             } else {
                 item.cur_scale = item.target_scale;
             }
+            if item.offset_x.abs() > 0.35 {
+                item.offset_x *= 0.72;
+                moving = true;
+            } else {
+                item.offset_x = 0.0;
+            }
+        }
+        if let Some(drag) = &mut self.drag {
+            let target_gap = if drag.insert_slot.is_some() { 1.0 } else { 0.0 };
+            let gdiff = target_gap - drag.gap_factor;
+            if gdiff.abs() > 0.002 {
+                drag.gap_factor += gdiff * 0.28;
+                moving = true;
+            } else {
+                drag.gap_factor = target_gap;
+            }
         }
         moving
     }
 
-    fn render(&mut self) {
-        let w = self.win_w.max(1) as u32;
-        let h = self.win_h.max(1) as u32;
-        let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return;
-        };
-
-        if self.items.is_empty() {
-            self.win.present(self.win_x, self.win_y, &pixmap);
-            return;
-        }
-
-        let (icon, gap, pad, div_w, margin) = self.base_metrics();
+    fn compute_slot_layout(&self) -> LayoutResult {
+        let (icon, gap, pad_x, pad_top, pad_bottom, div_w, margin) = self.base_metrics();
         let wh = self.win_h as f32;
         let ww = self.win_w as f32;
+        let bg_h = icon + pad_top + pad_bottom;
+        let bg_y = wh - margin - bg_h;
+        let icon_baseline_y = wh - margin - pad_bottom;
+        let mut slots = vec![None; self.items.len()];
 
-        // Calculate magnified total span
+        if let Some(drag) = &self.drag {
+            let mut rem_pinned: Vec<usize> = Vec::new();
+            let mut rem_running: Vec<usize> = Vec::new();
+            let mut dragged_run_pos: usize = 0;
+            let dragged_is_running = drag.source_pinned_idx.is_none();
+
+            for (i, item) in self.items.iter().enumerate() {
+                if item.id == drag.source_id {
+                    if dragged_is_running {
+                        dragged_run_pos = rem_running.len();
+                    }
+                    continue;
+                }
+                if item.pinned_index.is_some() {
+                    rem_pinned.push(i);
+                } else {
+                    rem_running.push(i);
+                }
+            }
+
+            let gap_f = drag.gap_factor.clamp(0.0, 1.0);
+            let pin_slot = drag.last_insert_slot.min(rem_pinned.len());
+
+            let pin_widths: Vec<f32> = rem_pinned
+                .iter()
+                .map(|&idx| icon * self.items[idx].cur_scale)
+                .collect();
+            let pin_w = section_width(&pin_widths, pin_slot, icon, gap, gap_f);
+
+            let run_widths: Vec<f32> = rem_running
+                .iter()
+                .map(|&idx| icon * self.items[idx].cur_scale)
+                .collect();
+            let run_col_f = if dragged_is_running { 1.0 - gap_f } else { 0.0 };
+            let run_w = if dragged_is_running {
+                section_width(&run_widths, dragged_run_pos, icon, gap, run_col_f)
+            } else {
+                plain_section_width(&run_widths, gap)
+            };
+
+            let div_f = if rem_pinned.is_empty() && rem_running.is_empty() {
+                0.0
+            } else if rem_pinned.is_empty() {
+                gap_f
+            } else if rem_running.is_empty() {
+                if dragged_is_running {
+                    1.0 - gap_f
+                } else {
+                    0.0
+                }
+            } else {
+                1.0
+            };
+
+            let div_total_w = if div_f > 0.001 {
+                (gap + div_w + gap) * div_f
+            } else {
+                0.0
+            };
+
+            let mag_items_w = pin_w + div_total_w + run_w;
+            let bg_w = mag_items_w + pad_x * 2.0;
+            let bg_x = (ww - bg_w) * 0.5;
+
+            let mut cursor_x = bg_x + pad_x;
+            let pin_positions = section_positions(cursor_x, &pin_widths, pin_slot, icon, gap, gap_f);
+            for (&item_idx, &(sx, sz)) in rem_pinned.iter().zip(pin_positions.iter()) {
+                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz, 1.0]);
+            }
+            cursor_x += pin_w;
+
+            let divider_x = if div_f > 0.001 {
+                let dx = cursor_x + (gap + div_w * 0.5) * div_f;
+                cursor_x += div_total_w;
+                Some(dx)
+            } else {
+                None
+            };
+
+            let run_positions = if dragged_is_running {
+                section_positions(cursor_x, &run_widths, dragged_run_pos, icon, gap, run_col_f)
+            } else {
+                plain_section_positions(cursor_x, &run_widths, gap)
+            };
+            for (&item_idx, &(sx, sz)) in rem_running.iter().zip(run_positions.iter()) {
+                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz, 1.0]);
+            }
+
+            // Jitter-free pinned origin & boundary computed as if the pinned gap is fully open
+            let full_pin_w =
+                (rem_pinned.len() + 1) as f32 * icon + rem_pinned.len() as f32 * gap;
+            let full_run_w = rem_running.len() as f32 * icon
+                + rem_running.len().saturating_sub(1) as f32 * gap;
+            let full_div_w = if !rem_running.is_empty() {
+                gap + div_w + gap
+            } else {
+                0.0
+            };
+            let full_bg_w = full_pin_w + full_div_w + full_run_w + pad_x * 2.0;
+            let pinned_origin_x = (ww - full_bg_w) * 0.5 + pad_x;
+            let pinned_divider_boundary_x = pinned_origin_x
+                + full_pin_w
+                + if !rem_running.is_empty() {
+                    gap + div_w * 0.5
+                } else {
+                    0.0
+                };
+
+            return LayoutResult {
+                bg_x,
+                bg_y,
+                bg_w,
+                bg_h,
+                divider_x,
+                divider_alpha: div_f,
+                pinned_origin_x,
+                pinned_divider_boundary_x,
+                slots,
+            };
+        }
+
+        // Normal (non-dragging) layout
         let mut mag_items_w = 0.0f32;
         for (i, item) in self.items.iter().enumerate() {
             if i > 0 {
@@ -491,50 +819,113 @@ impl DockState {
             mag_items_w += icon * item.cur_scale;
         }
 
-        // Pill width follows the magnified icons; height stays fixed so magnified icons rise above it.
-        let bg_w = mag_items_w + pad * 2.0;
-        let bg_h = icon + pad * 2.0;
+        let bg_w = mag_items_w + pad_x * 2.0;
         let bg_x = (ww - bg_w) * 0.5;
-        let bg_y = wh - margin - bg_h;
-        let radius = 18.0 * self.scale;
+        let pinned_origin_x = bg_x + pad_x;
+        let mut cursor_x = pinned_origin_x;
+        let mut divider_x = None;
+        let mut pinned_end_x = pinned_origin_x;
 
-        if let Some(bg_path) = rounded_rect(bg_x, bg_y, bg_w, bg_h, radius) {
-            fill_path(&mut pixmap, &bg_path, self.palette.surface);
-            stroke_path(&mut pixmap, &bg_path, self.palette.border, 1.0 * self.scale);
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                cursor_x += gap;
+            }
+            if item.is_divider_before {
+                let dx = cursor_x + div_w * 0.5;
+                divider_x = Some(dx);
+                cursor_x += div_w + gap;
+            }
+            let sz = icon * item.cur_scale;
+            let iy = icon_baseline_y - sz;
+            slots[i] = Some([cursor_x, iy, sz, 1.0]);
+            cursor_x += sz;
+            if item.pinned_index.is_some() {
+                pinned_end_x = cursor_x;
+            }
         }
 
-        let icon_baseline_y = wh - margin - pad;
-        let dot_y = wh - margin - pad * 0.45;
-        let dot_r = 2.0 * self.scale;
+        let pinned_divider_boundary_x = divider_x.unwrap_or(pinned_end_x);
 
-        let mut cursor_x = bg_x + pad;
+        LayoutResult {
+            bg_x,
+            bg_y,
+            bg_w,
+            bg_h,
+            divider_x,
+            divider_alpha: if divider_x.is_some() { 1.0 } else { 0.0 },
+            pinned_origin_x,
+            pinned_divider_boundary_x,
+            slots,
+        }
+    }
+
+    fn render(&mut self) {
+        let w = self.win_w.max(1) as u32;
+        let h = self.win_h.max(1) as u32;
+        let Some(mut pixmap) = Pixmap::new(w, h) else {
+            return;
+        };
+
+        if self.items.is_empty() {
+            self.win.present(self.win_x, self.win_y, &pixmap);
+            self.needs_render = false;
+            return;
+        }
+
+        let (icon, _, _, pad_top, pad_bottom, _, _) = self.base_metrics();
+        let ww = self.win_w as f32;
+        let layout = self.compute_slot_layout();
+        let radius = (layout.bg_h * 0.31).clamp(20.0 * self.scale, 28.0 * self.scale);
+        draw_clear_glass_pill(
+            &mut pixmap,
+            layout.bg_x,
+            layout.bg_y,
+            layout.bg_w,
+            layout.bg_h,
+            radius,
+            self.scale,
+        );
+
+        if let Some(dx) = layout.divider_x {
+            let da = layout.divider_alpha.clamp(0.0, 1.0);
+            if da > 0.01 {
+                let dy0 = layout.bg_y + pad_top + 6.0 * self.scale;
+                let dy1 = layout.bg_y + pad_top + icon - 6.0 * self.scale;
+                let div_col = Color::from_rgba8(255, 255, 255, (115.0 * da).round() as u8);
+                if let Some(div_path) = rounded_rect(
+                    dx - 0.5 * self.scale,
+                    dy0,
+                    1.0 * self.scale,
+                    dy1 - dy0,
+                    0.5,
+                ) {
+                    fill_path(&mut pixmap, &div_path, div_col);
+                }
+            }
+        }
+
+        let dot_y = layout.bg_y + layout.bg_h - pad_bottom * 0.5;
+        let dot_r = 2.2 * self.scale;
         let mut hovered_idx = None;
         let mut hovered_rect = [0.0f32; 4];
 
         for i in 0..self.items.len() {
-            if i > 0 {
-                cursor_x += gap;
-            }
-            if self.items[i].is_divider_before {
-                let dx = cursor_x + div_w * 0.5;
-                let dy0 = bg_y + pad + 4.0 * self.scale;
-                let dy1 = bg_y + bg_h - pad - 4.0 * self.scale;
-                if let Some(div_path) =
-                    rounded_rect(dx - 0.5 * self.scale, dy0, 1.0 * self.scale, dy1 - dy0, 0.5)
-                {
-                    fill_path(&mut pixmap, &div_path, self.palette.border);
-                }
-                cursor_x += div_w + gap;
-            }
+            let Some([slot_x, iy, sz, opacity]) = layout.slots[i] else {
+                self.items[i].hit_rect = [0.0; 4];
+                continue;
+            };
 
-            let cur_s = self.items[i].cur_scale;
-            let sz = icon * cur_s;
-            let ix = cursor_x;
-            let iy = icon_baseline_y - sz;
+            let ix = slot_x + self.items[i].offset_x;
+            self.items[i].hit_rect = [ix, iy, sz, sz + pad_bottom];
+            self.items[i].last_screen_cx = Some(self.win_x as f32 + ix + sz * 0.5);
 
-            self.items[i].hit_rect = [ix, iy, sz, sz + pad];
-
-            if self.mouse_inside && self.mouse_x >= ix && self.mouse_x <= ix + sz {
+            if self.drag.is_none()
+                && self.mouse_inside
+                && self.mouse_x >= ix
+                && self.mouse_x <= ix + sz
+                && self.mouse_y >= iy
+                && self.mouse_y <= layout.bg_y + layout.bg_h
+            {
                 hovered_idx = Some(i);
                 hovered_rect = [ix, iy, sz, sz];
             }
@@ -543,7 +934,7 @@ impl DockState {
             let sx = sz / icon_pm.width() as f32;
             let sy = sz / icon_pm.height() as f32;
             let paint = PixmapPaint {
-                opacity: 1.0,
+                opacity,
                 blend_mode: tiny_skia::BlendMode::SourceOver,
                 quality: FilterQuality::Bicubic,
             };
@@ -559,64 +950,318 @@ impl DockState {
             if self.items[i].running.is_some() {
                 let dot_cx = ix + sz * 0.5;
                 if let Some(dot_path) = circle(dot_cx, dot_y, dot_r) {
-                    fill_path(&mut pixmap, &dot_path, self.palette.text);
+                    fill_path(&mut pixmap, &dot_path, Color::from_rgba8(255, 255, 255, 238));
+                    stroke_path(&mut pixmap, &dot_path, Color::from_rgba8(0, 0, 0, 80), 0.75 * self.scale);
                 }
             }
-
-            cursor_x += sz;
         }
 
         self.hovered_idx = hovered_idx;
 
-        if let Some(idx) = hovered_idx {
-            let label = fit_ellipsis(
-                &self.items[idx].label,
-                12.0 * self.scale,
-                FontKind::Regular,
-                220.0 * self.scale,
-            );
-            let font_px = 12.0 * self.scale;
-            let (tw, th) = measure(&label, font_px, FontKind::Regular);
-            let pill_px = 10.0 * self.scale;
-            let pill_py = 4.0 * self.scale;
-            let pill_w = tw + pill_px * 2.0;
-            let pill_h = th + pill_py * 2.0;
-            let pill_x = (hovered_rect[0] + hovered_rect[2] * 0.5 - pill_w * 0.5)
-                .clamp(4.0, ww - pill_w - 4.0);
-            let pill_y = (hovered_rect[1] - 10.0 * self.scale - pill_h).max(2.0);
-
-            if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 7.0 * self.scale) {
-                fill_path(&mut pixmap, &pill_path, Color::from_rgba8(28, 28, 30, 232));
-                stroke_path(
+        if self.drag.is_none() {
+            if let Some(idx) = hovered_idx {
+                draw_pill_label(
                     &mut pixmap,
-                    &pill_path,
+                    &self.items[idx].label,
+                    hovered_rect[0] + hovered_rect[2] * 0.5,
+                    hovered_rect[1] - 10.0 * self.scale,
+                    ww,
+                    self.scale,
                     Color::from_rgba8(255, 255, 255, 36),
-                    1.0 * self.scale,
                 );
             }
-            draw_text(
-                &mut pixmap,
-                &label,
-                pill_x + pill_px,
-                pill_y + pill_py,
-                font_px,
-                FontKind::Regular,
-                Color::from_rgba8(255, 255, 255, 255),
-            );
         }
 
         self.win.present(self.win_x, self.win_y, &pixmap);
+        self.needs_render = false;
+    }
+
+    fn render_ghost(&mut self) {
+        let Some(drag) = self.drag.as_ref() else {
+            return;
+        };
+        let Some(ghost) = self.ghost.as_mut() else {
+            return;
+        };
+
+        let scale = self.scale;
+        let icon = self.cfg.dock.icon_size as f32 * scale;
+        let g_icon = icon * 1.12;
+        let gw = (g_icon + 28.0 * scale).max(136.0 * scale).ceil() as i32;
+        let gh = (g_icon + 58.0 * scale).ceil() as i32;
+        let Some(mut pixmap) = Pixmap::new(gw.max(1) as u32, gh.max(1) as u32) else {
+            return;
+        };
+
+        let icon_x = (gw as f32 - g_icon) * 0.5;
+        let icon_y = gh as f32 - g_icon - 14.0 * scale;
+
+        if let Some(shadow_path) = rounded_rect(
+            icon_x + 2.0 * scale,
+            icon_y + 5.0 * scale,
+            g_icon - 4.0 * scale,
+            g_icon - 2.0 * scale,
+            (g_icon * 0.22).max(8.0 * scale),
+        ) {
+            fill_path(&mut pixmap, &shadow_path, Color::from_rgba8(0, 0, 0, 75));
+        }
+
+        let icon_pm = icons::get_icon(&drag.icon_path, &drag.label);
+        let sx = g_icon / icon_pm.width() as f32;
+        let sy = g_icon / icon_pm.height() as f32;
+        let paint = PixmapPaint {
+            opacity: if drag.will_remove { 0.80 } else { 0.96 },
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+            quality: FilterQuality::Bicubic,
+        };
+        pixmap.draw_pixmap(
+            0,
+            0,
+            icon_pm.as_ref(),
+            &paint,
+            Transform::from_scale(sx, sy).post_translate(icon_x, icon_y),
+            None,
+        );
+
+        let badge = if drag.will_remove {
+            Some(("Remove", Color::from_rgba8(255, 69, 58, 190)))
+        } else if drag.source_pinned_idx.is_none() && drag.insert_slot.is_some() {
+            Some(("Pin to Dock", Color::from_rgba8(255, 255, 255, 50)))
+        } else {
+            None
+        };
+        if let Some((text, rim)) = badge {
+            draw_pill_label(
+                &mut pixmap,
+                text,
+                gw as f32 * 0.5,
+                icon_y - 8.0 * scale,
+                gw as f32,
+                scale,
+                rim,
+            );
+        }
+
+        let icon_cx_screen = drag.cur_sx as f32 - drag.grab_offset_x;
+        let icon_cy_screen = drag.cur_sy as f32 - drag.grab_offset_y;
+        let gx = (icon_cx_screen - gw as f32 * 0.5).round() as i32;
+        let gy = (icon_cy_screen - (icon_y + g_icon * 0.5)).round() as i32;
+        ghost.present(gx, gy, &pixmap);
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
         for (i, item) in self.items.iter().enumerate() {
             let [rx, ry, rw, rh] = item.hit_rect;
-            if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+            if rw > 0.0 && rh > 0.0 && x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
                 return Some(i);
             }
         }
         None
     }
+}
+
+fn draw_pill_label(
+    pixmap: &mut Pixmap,
+    raw_text: &str,
+    center_x: f32,
+    bottom_y: f32,
+    max_width: f32,
+    scale: f32,
+    rim_color: Color,
+) {
+    let font_px = 12.0 * scale;
+    let label = fit_ellipsis(raw_text, font_px, FontKind::Medium, 220.0 * scale);
+    let (tw, th) = measure(&label, font_px, FontKind::Medium);
+    let pill_px = 10.0 * scale;
+    let pill_py = 4.0 * scale;
+    let pill_w = tw + pill_px * 2.0;
+    let pill_h = th + pill_py * 2.0;
+    let max_x = (max_width - pill_w - 4.0).max(4.0);
+    let pill_x = (center_x - pill_w * 0.5).clamp(4.0, max_x);
+    let pill_y = (bottom_y - pill_h).max(2.0);
+
+    if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 7.0 * scale) {
+        fill_path(pixmap, &pill_path, Color::from_rgba8(28, 28, 30, 236));
+        stroke_path(pixmap, &pill_path, rim_color, 1.0 * scale);
+    }
+    draw_text(
+        pixmap,
+        &label,
+        pill_x + pill_px,
+        pill_y + pill_py,
+        font_px,
+        FontKind::Medium,
+        Color::from_rgba8(255, 255, 255, 255),
+    );
+}
+
+fn plain_section_width(widths: &[f32], gap: f32) -> f32 {
+    if widths.is_empty() {
+        return 0.0;
+    }
+    widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * gap
+}
+
+fn plain_section_positions(start_x: f32, widths: &[f32], gap: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(widths.len());
+    let mut x = start_x;
+    for (i, &w) in widths.iter().enumerate() {
+        if i > 0 {
+            x += gap;
+        }
+        out.push((x, w));
+        x += w;
+    }
+    out
+}
+
+fn section_width(widths: &[f32], slot: usize, gap_item_w: f32, gap: f32, f: f32) -> f32 {
+    let n = widths.len();
+    if n == 0 {
+        return gap_item_w * f;
+    }
+    let items_sum: f32 = widths.iter().sum();
+    let _ = slot;
+    items_sum + (n - 1) as f32 * gap + (gap_item_w + gap) * f
+}
+
+fn section_positions(
+    start_x: f32,
+    widths: &[f32],
+    slot: usize,
+    gap_item_w: f32,
+    gap: f32,
+    f: f32,
+) -> Vec<(f32, f32)> {
+    let n = widths.len();
+    let mut out = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    let slot = slot.min(n);
+    let mut x = start_x;
+    if slot == 0 {
+        x += (gap_item_w + gap) * f;
+    }
+    for (i, &w) in widths.iter().enumerate() {
+        if i > 0 {
+            if i == slot {
+                x += gap + (gap_item_w + gap) * f;
+            } else {
+                x += gap;
+            }
+        }
+        out.push((x, w));
+        x += w;
+    }
+    out
+}
+
+fn compute_drag_slot(
+    dragged_local_cx: f32,
+    pinned_origin_x: f32,
+    icon: f32,
+    gap: f32,
+    rem_pinned_count: usize,
+) -> usize {
+    if rem_pinned_count == 0 {
+        return 0;
+    }
+    let step = (icon + gap).max(1.0);
+    let slot0_cx = pinned_origin_x + icon * 0.5;
+    ((dragged_local_cx - slot0_cx) / step)
+        .round()
+        .clamp(0.0, rem_pinned_count as f32) as usize
+}
+
+fn update_will_remove(prev: bool, cur_sy: i32, pill_top_sy: i32, scale: f32) -> bool {
+    let enter_y = pill_top_sy - (88.0 * scale).round() as i32;
+    let exit_y = pill_top_sy - (64.0 * scale).round() as i32;
+    if cur_sy < enter_y {
+        true
+    } else if cur_sy > exit_y {
+        false
+    } else {
+        prev
+    }
+}
+
+fn resolve_current_pinned_idx(
+    pinned: &[String],
+    expected_idx: Option<usize>,
+    pinned_path: Option<&str>,
+) -> Option<usize> {
+    if let Some(idx) = expected_idx {
+        if let Some(found) = pinned.get(idx) {
+            if pinned_path.is_none_or(|p| found.eq_ignore_ascii_case(p)) {
+                return Some(idx);
+            }
+        }
+    }
+    let target = pinned_path?;
+    pinned.iter().position(|p| p.eq_ignore_ascii_case(target))
+}
+
+fn apply_drop_to_pinned(
+    pinned: &mut Vec<String>,
+    source_pinned_idx: Option<usize>,
+    pin_entry: &str,
+    insert_slot: Option<usize>,
+    will_remove: bool,
+) -> bool {
+    if source_pinned_idx.is_some() {
+        let Some(src_idx) = resolve_current_pinned_idx(pinned, source_pinned_idx, Some(pin_entry))
+        else {
+            return false;
+        };
+        if will_remove {
+            pinned.remove(src_idx);
+            return true;
+        }
+        let Some(slot) = insert_slot else {
+            return false;
+        };
+        let entry = pinned.remove(src_idx);
+        let dst = slot.min(pinned.len());
+        pinned.insert(dst, entry);
+        dst != src_idx
+    } else {
+        let Some(slot) = insert_slot else {
+            return false;
+        };
+        if pin_entry.is_empty() {
+            return false;
+        }
+        if let Some(existing) = pinned.iter().position(|p| p.eq_ignore_ascii_case(pin_entry)) {
+            let entry = pinned.remove(existing);
+            let dst = slot.min(pinned.len());
+            pinned.insert(dst, entry);
+            dst != existing
+        } else {
+            let dst = slot.min(pinned.len());
+            pinned.insert(dst, pin_entry.to_string());
+            true
+        }
+    }
+}
+
+fn item_pin_entry(item: &DockItem) -> Option<String> {
+    if let Some(p) = &item.pinned_path {
+        if !p.is_empty() {
+            return Some(p.clone());
+        }
+    }
+    if let Some(app) = &item.running {
+        let entry = app
+            .aumid
+            .as_ref()
+            .map(|a| format!(r"shell:AppsFolder\{a}"))
+            .unwrap_or_else(|| app.exe.clone());
+        if !entry.is_empty() {
+            return Some(entry);
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn dock_wndproc(
@@ -627,26 +1272,207 @@ unsafe extern "system" fn dock_wndproc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            let mx = (lparam.0 as i16) as f32;
+            let my = ((lparam.0 >> 16) as i16) as f32;
+            let should_capture = DOCK.with(|d| {
+                let Ok(mut guard) = d.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(s) = guard.as_mut() else {
+                    return false;
+                };
+                let Some(idx) = s.hit_test(mx, my) else {
+                    return false;
+                };
+                let [rx, ry, rw, _] = s.items[idx].hit_rect;
+                let icon_cx = rx + rw * 0.5;
+                let icon_cy = ry + rw * 0.5;
+                s.pressed = Some(PressState {
+                    item_id: s.items[idx].id.clone(),
+                    start_sx: s.win_x + mx.round() as i32,
+                    start_sy: s.win_y + my.round() as i32,
+                    grab_offset_x: mx - icon_cx,
+                    grab_offset_y: my - icon_cy,
+                });
+                true
+            });
+            if should_capture {
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let mx = (lparam.0 as i16) as f32;
             let my = ((lparam.0 >> 16) as i16) as f32;
             let mut need_track = false;
             let mut animate = false;
+            let mut show_ghost: Option<HWND> = None;
+
             DOCK.with(|d| {
                 if let Ok(mut guard) = d.try_borrow_mut() {
                     if let Some(s) = guard.as_mut() {
                         s.mouse_x = mx;
-                        let _ = my;
-                        s.mouse_inside = true;
-                        if !s.tracking_leave {
-                            s.tracking_leave = true;
-                            need_track = true;
+                        s.mouse_y = my;
+                        s.needs_render = true;
+
+                        let sx = s.win_x + mx.round() as i32;
+                        let sy = s.win_y + my.round() as i32;
+
+                        if s.drag.is_none() {
+                            if let Some(press) = s.pressed.clone() {
+                                let dx = (sx - press.start_sx) as f32;
+                                let dy = (sy - press.start_sy) as f32;
+                                if (dx * dx + dy * dy).sqrt() >= 7.0 * s.scale {
+                                    if let Some(item) =
+                                        s.items.iter().find(|it| it.id == press.item_id).cloned()
+                                    {
+                                        if let Some(pin_entry) = item_pin_entry(&item) {
+                                            let initial_slot = item.pinned_index.unwrap_or(0);
+                                            let initial_gap =
+                                                if item.pinned_index.is_some() { 1.0 } else { 0.0 };
+                                            s.drag = Some(DragState {
+                                                source_id: item.id.clone(),
+                                                source_pinned_idx: item.pinned_index,
+                                                source_running_key: item
+                                                    .running
+                                                    .as_ref()
+                                                    .map(|a| a.key.clone()),
+                                                pin_entry,
+                                                label: item.label.clone(),
+                                                icon_path: item.icon_path.clone(),
+                                                grab_offset_x: press.grab_offset_x,
+                                                grab_offset_y: press.grab_offset_y,
+                                                cur_sx: sx,
+                                                cur_sy: sy,
+                                                insert_slot: item.pinned_index,
+                                                last_insert_slot: initial_slot,
+                                                will_remove: false,
+                                                gap_factor: initial_gap,
+                                            });
+                                            s.hovered_idx = None;
+                                            s.update_targets();
+                                            show_ghost = s.ghost.as_ref().map(|g| g.hwnd);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        s.update_targets();
-                        animate = true;
+
+                        if s.drag.is_some() {
+                            let layout = s.compute_slot_layout();
+                            let (icon, gap, _, _, _, _, _) = s.base_metrics();
+                            let pill_top_sy = s.win_y + layout.bg_y.round() as i32;
+
+                            let (
+                                source_id,
+                                source_pinned_idx,
+                                grab_offset_x,
+                                prev_will_remove,
+                                prev_slot,
+                                prev_last_slot,
+                            ) = {
+                                let drag = s.drag.as_ref().unwrap();
+                                (
+                                    drag.source_id.clone(),
+                                    drag.source_pinned_idx,
+                                    drag.grab_offset_x,
+                                    drag.will_remove,
+                                    drag.insert_slot,
+                                    drag.last_insert_slot,
+                                )
+                            };
+
+                            let rem_pinned_count = s
+                                .items
+                                .iter()
+                                .filter(|it| it.pinned_index.is_some() && it.id != source_id)
+                                .count();
+
+                            let dragged_local_cx = (sx as f32 - grab_offset_x) - s.win_x as f32;
+                            let (new_will_remove, new_insert_slot, new_last_slot) =
+                                if source_pinned_idx.is_some() {
+                                    let wr =
+                                        update_will_remove(prev_will_remove, sy, pill_top_sy, s.scale);
+                                    if wr {
+                                        (true, None, prev_last_slot)
+                                    } else {
+                                        let slot = compute_drag_slot(
+                                            dragged_local_cx,
+                                            layout.pinned_origin_x,
+                                            icon,
+                                            gap,
+                                            rem_pinned_count,
+                                        );
+                                        (false, Some(slot), slot)
+                                    }
+                                } else {
+                                    let enter_y = pill_top_sy - (88.0 * s.scale).round() as i32;
+                                    let in_pinned_x = rem_pinned_count == 0
+                                        || dragged_local_cx
+                                            <= layout.pinned_divider_boundary_x + icon * 0.25;
+                                    if sy >= enter_y && in_pinned_x {
+                                        let slot = compute_drag_slot(
+                                            dragged_local_cx,
+                                            layout.pinned_origin_x,
+                                            icon,
+                                            gap,
+                                            rem_pinned_count,
+                                        );
+                                        (false, Some(slot), slot)
+                                    } else {
+                                        (false, None, prev_last_slot)
+                                    }
+                                };
+
+                            let slot_changed = new_insert_slot != prev_slot;
+                            let old_pos = if slot_changed {
+                                Some(s.capture_screen_positions())
+                            } else {
+                                None
+                            };
+
+                            if let Some(drag) = s.drag.as_mut() {
+                                drag.cur_sx = sx;
+                                drag.cur_sy = sy;
+                                drag.will_remove = new_will_remove;
+                                drag.insert_slot = new_insert_slot;
+                                drag.last_insert_slot = new_last_slot;
+                            }
+
+                            if let Some((old_by_id, old_by_run)) = old_pos {
+                                s.apply_flip_offsets(&old_by_id, &old_by_run);
+                            }
+
+                            if show_ghost.is_some() {
+                                s.render();
+                            }
+                            s.render_ghost();
+                            animate = true;
+                        } else {
+                            s.mouse_inside = true;
+                            if !s.tracking_leave {
+                                s.tracking_leave = true;
+                                need_track = true;
+                            }
+                            s.update_targets();
+                            animate = true;
+                        }
                     }
                 }
             });
+
+            if let Some(gh) = show_ghost {
+                let _ = SetWindowPos(
+                    gh,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
             if need_track {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -668,6 +1494,7 @@ unsafe extern "system" fn dock_wndproc(
                         s.mouse_inside = false;
                         s.tracking_leave = false;
                         s.hovered_idx = None;
+                        s.needs_render = true;
                         s.update_targets();
                     }
                 }
@@ -680,17 +1507,67 @@ unsafe extern "system" fn dock_wndproc(
             let my = ((lparam.0 >> 16) as i16) as f32;
             let fg = GetForegroundWindow();
 
+            let mut hide_ghost: Option<HWND> = None;
+            let mut release_cap = false;
+            let mut save_cfg: Option<Config> = None;
+            let mut animate = false;
+
             let action = DOCK.with(|d| {
-                let Ok(guard) = d.try_borrow_mut() else {
+                let Ok(mut guard) = d.try_borrow_mut() else {
                     return DockAction::None;
                 };
-                let Some(s) = guard.as_ref() else {
+                let Some(s) = guard.as_mut() else {
                     return DockAction::None;
                 };
+
+                if let Some(drag) = s.drag.take() {
+                    s.pressed = None;
+                    release_cap = true;
+                    hide_ghost = s.ghost.as_ref().map(|g| g.hwnd);
+
+                    let (mut old_by_id, mut old_by_run) = s.capture_screen_positions();
+                    let drop_cx = drag.cur_sx as f32 - drag.grab_offset_x;
+                    old_by_id.insert(drag.source_id.clone(), drop_cx);
+                    if drag.source_pinned_idx.is_none() {
+                        let low = drag.pin_entry.to_ascii_lowercase();
+                        old_by_id.insert(format!("pin:{low}"), drop_cx);
+                    }
+                    if let Some(rk) = &drag.source_running_key {
+                        old_by_run.insert(rk.clone(), drop_cx);
+                    }
+
+                    let changed = apply_drop_to_pinned(
+                        &mut s.cfg.dock.pinned,
+                        drag.source_pinned_idx,
+                        &drag.pin_entry,
+                        drag.insert_slot,
+                        drag.will_remove,
+                    );
+                    if changed {
+                        s.rebuild_items();
+                        s.recompute_geometry();
+                        save_cfg = Some(s.cfg.clone());
+                    }
+                    s.apply_flip_offsets(&old_by_id, &old_by_run);
+                    s.update_targets();
+                    s.needs_render = true;
+                    s.render();
+                    animate = true;
+                    return DockAction::None;
+                }
+
+                let Some(press) = s.pressed.take() else {
+                    return DockAction::None;
+                };
+                release_cap = true;
+
                 let Some(idx) = s.hit_test(mx, my) else {
                     return DockAction::None;
                 };
                 let item = &s.items[idx];
+                if item.id != press.item_id {
+                    return DockAction::None;
+                }
                 if let Some(app) = &item.running {
                     if app.windows.contains(&fg) {
                         DockAction::MinimizeAll(app.windows.clone())
@@ -706,6 +1583,23 @@ unsafe extern "system" fn dock_wndproc(
                 }
             });
 
+            if let Some(gh) = hide_ghost {
+                let _ = ShowWindow(gh, SW_HIDE);
+            }
+            if release_cap {
+                let _ = ReleaseCapture();
+            }
+            if animate {
+                frameclock::set_animating(true);
+            }
+            if let Some(cfg) = save_cfg {
+                if let Err(e) = config::save(&cfg) {
+                    log::warn!("Failed to save dock config: {e}");
+                }
+                crate::update_core_config(cfg);
+                update_appbar_pos();
+            }
+
             match action {
                 DockAction::Launch(path) => shell_open(&path),
                 DockAction::Activate(target) => activate::activate(target),
@@ -718,17 +1612,44 @@ unsafe extern "system" fn dock_wndproc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            let mut cancel_ghost: Option<HWND> = None;
+            let mut release_cap = false;
+            DOCK.with(|d| {
+                if let Ok(mut guard) = d.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        if s.drag.is_some() || s.pressed.is_some() {
+                            s.suppress_next_rbuttonup = true;
+                            cancel_ghost = s.cancel_drag_state();
+                            release_cap = true;
+                        }
+                    }
+                }
+            });
+            if let Some(gh) = cancel_ghost {
+                let _ = ShowWindow(gh, SW_HIDE);
+            }
+            if release_cap {
+                let _ = ReleaseCapture();
+                frameclock::set_animating(true);
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             let mx = (lparam.0 as i16) as f32;
             let my = ((lparam.0 >> 16) as i16) as f32;
 
             let action = DOCK.with(|d| {
-                let Ok(guard) = d.try_borrow_mut() else {
+                let Ok(mut guard) = d.try_borrow_mut() else {
                     return DockAction::None;
                 };
-                let Some(s) = guard.as_ref() else {
+                let Some(s) = guard.as_mut() else {
                     return DockAction::None;
                 };
+                if s.suppress_next_rbuttonup {
+                    s.suppress_next_rbuttonup = false;
+                    return DockAction::None;
+                }
                 let Some(idx) = s.hit_test(mx, my) else {
                     return DockAction::None;
                 };
@@ -748,6 +1669,23 @@ unsafe extern "system" fn dock_wndproc(
             } = action
             {
                 show_context_menu(hwnd, screen_x, screen_y, item);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let mut cancel_ghost: Option<HWND> = None;
+            DOCK.with(|d| {
+                if let Ok(mut guard) = d.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        if s.drag.is_some() || s.pressed.is_some() {
+                            cancel_ghost = s.cancel_drag_state();
+                        }
+                    }
+                }
+            });
+            if let Some(gh) = cancel_ghost {
+                let _ = ShowWindow(gh, SW_HIDE);
+                frameclock::set_animating(true);
             }
             LRESULT(0)
         }
@@ -782,6 +1720,15 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     const CMD_TOGGLE_PIN: usize = 2002;
     const CMD_SHOW_EXPLORER: usize = 2003;
     const CMD_QUIT: usize = 2004;
+    const CMD_MOVE_LEFT: usize = 2005;
+    const CMD_MOVE_RIGHT: usize = 2006;
+
+    let pinned_len = DOCK.with(|d| {
+        d.borrow()
+            .as_ref()
+            .map(|s| s.cfg.dock.pinned.len())
+            .unwrap_or(0)
+    });
 
     let mut win_hwnds: Vec<HWND> = Vec::new();
     if let Some(app) = &item.running {
@@ -806,6 +1753,14 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
             w!("Keep in Dock")
         };
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PIN, pin_label);
+        if let Some(idx) = item.pinned_index {
+            if idx > 0 {
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
+            }
+            if idx + 1 < pinned_len {
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_RIGHT, w!("Move Right"));
+            }
+        }
         if !app.exe.is_empty() {
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
         }
@@ -813,6 +1768,14 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     } else {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN, w!("Open"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PIN, w!("Remove from Dock"));
+        if let Some(idx) = item.pinned_index {
+            if idx > 0 {
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
+            }
+            if idx + 1 < pinned_len {
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_RIGHT, w!("Move Right"));
+            }
+        }
         if let Some(p) = &item.pinned_path {
             if Path::new(p).exists() {
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
@@ -871,7 +1834,12 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         CMD_QUIT => {
             if let Some(app) = &item.running {
                 for &w in &app.windows {
-                    let _ = PostMessageW(w, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(
+                        w,
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             }
         }
@@ -883,9 +1851,16 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
                 let Some(s) = guard.as_mut() else {
                     return DockAction::None;
                 };
-                if let Some(pin_idx) = item.pinned_index {
-                    if pin_idx < s.cfg.dock.pinned.len() {
+                let (old_by_id, old_by_run) = s.capture_screen_positions();
+                let mut changed = false;
+                if item.pinned_index.is_some() {
+                    if let Some(pin_idx) = resolve_current_pinned_idx(
+                        &s.cfg.dock.pinned,
+                        item.pinned_index,
+                        item.pinned_path.as_deref(),
+                    ) {
                         s.cfg.dock.pinned.remove(pin_idx);
+                        changed = true;
                     }
                 } else if let Some(app) = &item.running {
                     let entry = app
@@ -895,21 +1870,65 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
                         .unwrap_or_else(|| app.exe.clone());
                     if !entry.is_empty() {
                         s.cfg.dock.pinned.push(entry);
+                        changed = true;
                     }
+                }
+                if !changed {
+                    return DockAction::None;
                 }
                 let new_cfg = s.cfg.clone();
                 s.rebuild_items();
                 s.recompute_geometry();
+                s.apply_flip_offsets(&old_by_id, &old_by_run);
                 s.render();
                 DockAction::SaveConfig(new_cfg)
             });
 
             if let DockAction::SaveConfig(cfg) = save_action {
+                frameclock::set_animating(true);
                 if let Err(e) = config::save(&cfg) {
                     log::warn!("Failed to save dock config: {e}");
                 }
                 crate::update_core_config(cfg);
                 update_appbar_pos();
+            }
+        }
+        CMD_MOVE_LEFT | CMD_MOVE_RIGHT => {
+            let dir: isize = if id == CMD_MOVE_LEFT { -1 } else { 1 };
+            let save_action = DOCK.with(|d| {
+                let Ok(mut guard) = d.try_borrow_mut() else {
+                    return DockAction::None;
+                };
+                let Some(s) = guard.as_mut() else {
+                    return DockAction::None;
+                };
+                let Some(idx) = resolve_current_pinned_idx(
+                    &s.cfg.dock.pinned,
+                    item.pinned_index,
+                    item.pinned_path.as_deref(),
+                ) else {
+                    return DockAction::None;
+                };
+                let next = idx as isize + dir;
+                if next < 0 || next as usize >= s.cfg.dock.pinned.len() {
+                    return DockAction::None;
+                }
+                let (old_by_id, old_by_run) = s.capture_screen_positions();
+                s.cfg.dock.pinned.swap(idx, next as usize);
+                let new_cfg = s.cfg.clone();
+                s.rebuild_items();
+                s.recompute_geometry();
+                s.apply_flip_offsets(&old_by_id, &old_by_run);
+                s.render();
+                DockAction::SaveConfig(new_cfg)
+            });
+
+            if let DockAction::SaveConfig(cfg) = save_action {
+                frameclock::set_animating(true);
+                if let Err(e) = config::save(&cfg) {
+                    log::warn!("Failed to save dock config: {e}");
+                }
+                crate::update_core_config(cfg);
             }
         }
         _ => {}
@@ -944,8 +1963,15 @@ fn friendly_pinned_name(path: &str) -> String {
     if low.contains("immersivecontrolpanel") {
         return "Settings".to_string();
     }
-    if let Some(aumid) = path.strip_prefix("shell:AppsFolder\\").or_else(|| path.strip_prefix("shell:appsfolder\\")) {
-        return tracker::resolve_display_name(&format!("aumid:{}", aumid.to_ascii_lowercase()), Some(aumid), "");
+    if let Some(aumid) = path
+        .strip_prefix("shell:AppsFolder\\")
+        .or_else(|| path.strip_prefix("shell:appsfolder\\"))
+    {
+        return tracker::resolve_display_name(
+            &format!("aumid:{}", aumid.to_ascii_lowercase()),
+            Some(aumid),
+            "",
+        );
     }
     Path::new(path)
         .file_stem()
@@ -968,5 +1994,84 @@ unsafe fn resolve_shell_link(lnk_path: &str) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_slot_boundaries_and_empty() {
+        assert_eq!(compute_drag_slot(100.0, 50.0, 48.0, 12.0, 0), 0);
+
+        // slot0_cx = 100 + 24 = 124; step = 60
+        assert_eq!(compute_drag_slot(50.0, 100.0, 48.0, 12.0, 3), 0);
+        assert_eq!(compute_drag_slot(124.0, 100.0, 48.0, 12.0, 3), 0);
+        assert_eq!(compute_drag_slot(153.0, 100.0, 48.0, 12.0, 3), 0);
+        assert_eq!(compute_drag_slot(155.0, 100.0, 48.0, 12.0, 3), 1);
+        assert_eq!(compute_drag_slot(244.0, 100.0, 48.0, 12.0, 3), 2);
+        assert_eq!(compute_drag_slot(400.0, 100.0, 48.0, 12.0, 3), 3);
+    }
+
+    #[test]
+    fn will_remove_hysteresis() {
+        let pill_top = 1000;
+        // Enter remove only above pill_top - 88
+        assert!(!update_will_remove(false, 912, pill_top, 1.0));
+        assert!(update_will_remove(false, 911, pill_top, 1.0));
+
+        // Stay inside hysteresis band (-88..-64)
+        assert!(update_will_remove(true, 920, pill_top, 1.0));
+        assert!(update_will_remove(true, 936, pill_top, 1.0));
+        assert!(!update_will_remove(false, 920, pill_top, 1.0));
+
+        // Exit remove below pill_top - 64
+        assert!(!update_will_remove(true, 937, pill_top, 1.0));
+    }
+
+    #[test]
+    fn apply_drop_reorders_pins_and_removes() {
+        let mut pinned = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+
+        // No-op drop in same slot
+        assert!(!apply_drop_to_pinned(&mut pinned, Some(1), "b", Some(1), false));
+        assert_eq!(pinned, vec!["a", "b", "c", "d"]);
+
+        // Move forward 0 -> 2
+        assert!(apply_drop_to_pinned(&mut pinned, Some(0), "a", Some(2), false));
+        assert_eq!(pinned, vec!["b", "c", "a", "d"]);
+
+        // Move backward 3 -> 1
+        assert!(apply_drop_to_pinned(&mut pinned, Some(3), "d", Some(1), false));
+        assert_eq!(pinned, vec!["b", "d", "c", "a"]);
+
+        // Remove via drag-up
+        assert!(apply_drop_to_pinned(&mut pinned, Some(1), "d", None, true));
+        assert_eq!(pinned, vec!["b", "c", "a"]);
+
+        // Drag running app outside pinned zone -> no-op
+        assert!(!apply_drop_to_pinned(&mut pinned, None, "x", None, false));
+        assert_eq!(pinned, vec!["b", "c", "a"]);
+
+        // Drag running app to slot 0, middle, end
+        assert!(apply_drop_to_pinned(&mut pinned, None, "x", Some(0), false));
+        assert_eq!(pinned, vec!["x", "b", "c", "a"]);
+        assert!(apply_drop_to_pinned(&mut pinned, None, "y", Some(2), false));
+        assert_eq!(pinned, vec!["x", "b", "y", "c", "a"]);
+        assert!(apply_drop_to_pinned(&mut pinned, None, "z", Some(99), false));
+        assert_eq!(pinned, vec!["x", "b", "y", "c", "a", "z"]);
+
+        // Dragging already-pinned entry from running path moves rather than duplicates
+        assert!(apply_drop_to_pinned(&mut pinned, None, "X", Some(3), false));
+        assert_eq!(pinned, vec!["b", "y", "c", "x", "a", "z"]);
+    }
+
+    #[test]
+    fn resolve_pinned_idx_handles_shifted_indices() {
+        let pinned = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(resolve_current_pinned_idx(&pinned, Some(1), Some("B")), Some(1));
+        assert_eq!(resolve_current_pinned_idx(&pinned, Some(0), Some("c")), Some(2));
+        assert_eq!(resolve_current_pinned_idx(&pinned, Some(0), Some("missing")), None);
     }
 }

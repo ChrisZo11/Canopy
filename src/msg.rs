@@ -17,6 +17,10 @@ pub const WM_APP_SHOW_ABOUT: u32 = WM_APP_BASE + 15;
 pub const WM_APP_SHOW_FORCE_QUIT: u32 = WM_APP_BASE + 16;
 pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP_BASE + 17;
 pub const WM_APP_QUIT: u32 = WM_APP_BASE + 18;
+pub const WM_APP_SYSCTRL_UPDATED: u32 = WM_APP_BASE + 19;
+pub const WM_APP_OPEN_MENUBAR_MENU: u32 = WM_APP_BASE + 20;
+pub const WM_APP_OPEN_APP_SUBMENU: u32 = WM_APP_BASE + 21;
+pub const WM_APP_SYSTRAY_UPDATED: u32 = WM_APP_BASE + 22;
 
 pub const TIMER_CONFIG_POLL: usize = 1;
 pub const TIMER_TASKBAR_RESHOW: usize = 2;

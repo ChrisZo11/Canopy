@@ -85,7 +85,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
             win,
             core_hwnd,
             cfg: cfg.clone(),
-            palette: theme::current_palette(&cfg.theme),
+            palette: theme::light_popup_palette(),
             scale,
             mon_left,
             mon_top,
@@ -128,10 +128,12 @@ pub fn toggle() {
     if visible {
         hide();
     } else {
+        crate::flyout::hide();
         appindex::refresh_if_stale(core_hwnd);
         SPOTLIGHT.with(|sp| {
             if let Ok(mut guard) = sp.try_borrow_mut() {
                 if let Some(s) = guard.as_mut() {
+                    s.palette = theme::light_popup_palette();
                     s.query.clear();
                     s.selected = 0;
                     s.caret_on = true;
@@ -154,6 +156,7 @@ pub fn show_demo() {
             return None;
         };
         let s = guard.as_mut()?;
+        s.palette = theme::light_popup_palette();
         s.query = "term".to_string();
         s.selected = 0;
         s.caret_on = true;
@@ -197,7 +200,7 @@ pub fn on_theme_changed(cfg: &Config) {
         if let Ok(mut guard) = sp.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 s.cfg = cfg.clone();
-                s.palette = theme::current_palette(&cfg.theme);
+                s.palette = theme::light_popup_palette();
                 if unsafe { IsWindowVisible(s.win.hwnd).as_bool() } {
                     s.render();
                 }
@@ -316,7 +319,7 @@ impl SpotlightState {
 
         if let Some(bg) = rounded_rect(1.0, 1.0, wf - 2.0, hf - 2.0, radius) {
             fill_path(&mut pm, &bg, self.palette.surface_solid);
-            stroke_path(&mut pm, &bg, self.palette.border, 1.0 * scale);
+            stroke_path(&mut pm, &bg, Color::from_rgba8(212, 212, 220, 255), 1.0 * scale);
         }
 
         // Magnifier glyph in search capsule

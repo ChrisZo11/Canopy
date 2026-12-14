@@ -58,6 +58,10 @@ fn is_explorer_window(hwnd: HWND) -> bool {
     }
 }
 
+pub fn find_explorer_taskbar() -> Option<HWND> {
+    find_primary_taskbar()
+}
+
 fn find_primary_taskbar() -> Option<HWND> {
     unsafe {
         let mut after = HWND::default();

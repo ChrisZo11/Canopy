@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use tiny_skia::Pixmap;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
@@ -9,9 +9,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, LoadCursorW, RegisterClassExW, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, ULW_ALPHA, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
+    UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, ULW_ALPHA, WNDCLASSEXW,
+    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 pub struct LayeredWindow {
@@ -31,11 +32,33 @@ impl LayeredWindow {
         activatable: bool,
         wndproc: WNDPROC,
     ) -> Result<Self, String> {
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        if !activatable {
+            ex_style |= WS_EX_NOACTIVATE;
+        }
+        Self::create_with_style(class_name, title, ex_style, wndproc)
+    }
+
+    pub fn create_overlay(class_name: PCWSTR, title: PCWSTR) -> Result<Self, String> {
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST
+            | WS_EX_NOACTIVATE
+            | WS_EX_TRANSPARENT;
+        Self::create_with_style(class_name, title, ex_style, Some(overlay_wndproc))
+    }
+
+    fn create_with_style(
+        class_name: PCWSTR,
+        title: PCWSTR,
+        ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
+        wndproc: WNDPROC,
+    ) -> Result<Self, String> {
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: wndproc,
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -44,11 +67,6 @@ impl LayeredWindow {
             };
             // RegisterClassExW fails if already registered; ignore ERROR_CLASS_ALREADY_EXISTS.
             let _ = RegisterClassExW(&wc);
-
-            let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-            if !activatable {
-                ex_style |= WS_EX_NOACTIVATE;
-            }
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -223,4 +241,13 @@ pub fn primary_monitor_info() -> (i32, i32, i32, i32, f32) {
 #[inline]
 pub fn dip(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }

@@ -39,6 +39,22 @@ pub struct MenuBarConfig {
     pub enabled: bool,
     pub height: i32,
     pub clock_format: String,
+    #[serde(default = "default_true")]
+    pub transparent: bool,
+    #[serde(default)]
+    pub show_bluetooth: bool,
+    #[serde(default)]
+    pub show_volume: bool,
+    #[serde(default = "default_true")]
+    pub show_wifi: bool,
+    #[serde(default = "default_true")]
+    pub show_app_tray: bool,
+    #[serde(default = "default_true")]
+    pub show_battery: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +104,7 @@ impl Default for Config {
 impl Default for DockConfig {
     fn default() -> Self {
         Self {
-            icon_size: 48,
+            icon_size: 56,
             magnify: 1.75,
             auto_hide: false,
             genie: true,
@@ -111,6 +127,12 @@ impl Default for MenuBarConfig {
             enabled: true,
             height: 26,
             clock_format: "ddd d MMM  HH:mm".to_string(),
+            transparent: true,
+            show_bluetooth: false,
+            show_volume: false,
+            show_wifi: true,
+            show_app_tray: true,
+            show_battery: true,
         }
     }
 }

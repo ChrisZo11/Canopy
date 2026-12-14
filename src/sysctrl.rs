@@ -1,0 +1,1746 @@
+use crate::msg::{INJECT_MAGIC, WM_APP_SYSCTRL_UPDATED};
+use std::collections::HashMap;
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::OsStrExt;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
+use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
+    BluetoothFindNextDevice, BluetoothFindRadioClose, BLUETOOTH_DEVICE_INFO,
+    BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+    SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
+};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPROPKEY, DEVPROPTYPE,
+    DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
+};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::NetworkManagement::WiFi::{
+    wlan_connection_mode_profile, wlan_intf_opcode_current_connection, WlanCloseHandle,
+    WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    WlanOpenHandle, WlanQueryInterface, WlanScan, WLAN_AVAILABLE_NETWORK,
+    WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoSetProxyBlanket, CLSCTX_ALL, CLSCTX_INPROC_SERVER, EOAC_NONE,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE,
+};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::Wmi::{
+    IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerMode {
+    Efficiency,
+    Balanced,
+    Performance,
+}
+
+impl PowerMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PowerMode::Efficiency => "Efficiency",
+            PowerMode::Balanced => "Balanced",
+            PowerMode::Performance => "Performance",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAction {
+    Prev,
+    PlayPause,
+    Next,
+}
+
+#[derive(Debug, Clone)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8,
+    pub secured: bool,
+    pub connected: bool,
+    pub has_profile: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtDeviceKind {
+    Speaker,
+    Earbuds,
+    Mouse,
+    Keyboard,
+    Phone,
+    Generic,
+}
+
+#[derive(Debug, Clone)]
+pub struct BtDevice {
+    pub name: String,
+    pub connected: bool,
+    pub address: u64,
+    pub battery_pct: Option<u8>,
+    pub kind: BtDeviceKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemSnapshot {
+    pub wifi_available: bool,
+    pub wifi_on: bool,
+    pub wifi_ssid: Option<String>,
+    pub wifi_signal: u8,
+    pub wifi_networks: Vec<WifiNetwork>,
+    pub wifi_scanning: bool,
+    pub bt_available: bool,
+    pub bt_on: bool,
+    pub bt_devices: Vec<BtDevice>,
+    pub volume: f32,
+    pub muted: bool,
+    pub audio_device: String,
+    pub brightness_available: bool,
+    pub brightness: u8,
+    pub dark_mode: bool,
+    pub power_mode: PowerMode,
+    pub battery_present: bool,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub battery_remaining_secs: Option<u32>,
+    pub media_available: bool,
+    pub media_title: String,
+    pub media_artist: String,
+    pub media_playing: bool,
+}
+
+impl Default for SystemSnapshot {
+    fn default() -> Self {
+        Self {
+            wifi_available: false,
+            wifi_on: false,
+            wifi_ssid: None,
+            wifi_signal: 0,
+            wifi_networks: Vec::new(),
+            wifi_scanning: false,
+            bt_available: false,
+            bt_on: false,
+            bt_devices: Vec::new(),
+            volume: 0.5,
+            muted: false,
+            audio_device: "Speakers".to_string(),
+            brightness_available: false,
+            brightness: 100,
+            dark_mode: true,
+            power_mode: PowerMode::Balanced,
+            battery_present: false,
+            battery_pct: 100,
+            battery_charging: false,
+            battery_remaining_secs: None,
+            media_available: false,
+            media_title: String::new(),
+            media_artist: String::new(),
+            media_playing: false,
+        }
+    }
+}
+
+enum Cmd {
+    RefreshAll,
+    RefreshWifi(bool),
+    RefreshBt,
+    SetBrightness(u8),
+    SetWifiRadio(bool),
+    SetBtRadio(bool),
+    ConnectWifi(String),
+    DisconnectWifi,
+    MediaAction(MediaAction),
+    Shutdown,
+}
+
+static SNAPSHOT: OnceLock<Arc<Mutex<SystemSnapshot>>> = OnceLock::new();
+static CMD_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn snap_arc() -> &'static Arc<Mutex<SystemSnapshot>> {
+    SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(SystemSnapshot::default())))
+}
+
+fn send_cmd(cmd: Cmd) {
+    if let Ok(guard) = CMD_TX.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+pub fn init(core_hwnd: HWND) {
+    let (vol, muted, dev) = read_volume();
+    let dark = read_dark_mode();
+    let pmode = read_power_mode();
+    let (bat_present, bat_pct, bat_chg, bat_rem) = read_battery();
+
+    if let Ok(mut s) = snap_arc().lock() {
+        s.volume = vol;
+        s.muted = muted;
+        s.audio_device = dev;
+        s.dark_mode = dark;
+        s.power_mode = pmode;
+        s.battery_present = bat_present;
+        s.battery_pct = bat_pct;
+        s.battery_charging = bat_chg;
+        s.battery_remaining_secs = bat_rem;
+    }
+
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    if let Ok(mut g) = CMD_TX.lock() {
+        *g = Some(tx.clone());
+    }
+
+    let core_raw = core_hwnd.0 as isize;
+    let handle = thread::Builder::new()
+        .name("sysctrl-mta".into())
+        .spawn(move || worker_loop(rx, tx, core_raw))
+        .ok();
+
+    if let Ok(mut wg) = WORKER.lock() {
+        *wg = handle;
+    }
+
+    send_cmd(Cmd::RefreshAll);
+}
+
+pub fn shutdown() {
+    send_cmd(Cmd::Shutdown);
+    if let Ok(mut g) = CMD_TX.lock() {
+        *g = None;
+    }
+    if let Ok(mut wg) = WORKER.lock() {
+        if let Some(h) = wg.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn snapshot() -> SystemSnapshot {
+    let mut s = snap_arc()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let (vol, muted, dev) = read_volume();
+    let dark = read_dark_mode();
+    let pmode = read_power_mode();
+    let (bat_present, bat_pct, bat_chg, bat_rem) = read_battery();
+    s.volume = vol;
+    s.muted = muted;
+    if !dev.is_empty() {
+        s.audio_device = dev;
+    }
+    s.dark_mode = dark;
+    s.power_mode = pmode;
+    s.battery_present = bat_present;
+    s.battery_pct = bat_pct;
+    s.battery_charging = bat_chg;
+    s.battery_remaining_secs = bat_rem;
+    s
+}
+
+pub fn request_refresh_all() {
+    send_cmd(Cmd::RefreshAll);
+}
+
+pub fn request_wifi_refresh(trigger_scan: bool) {
+    if trigger_scan {
+        if let Ok(mut s) = snap_arc().lock() {
+            s.wifi_scanning = true;
+        }
+    }
+    send_cmd(Cmd::RefreshWifi(trigger_scan));
+}
+
+pub fn request_bt_refresh() {
+    send_cmd(Cmd::RefreshBt);
+}
+
+pub fn set_brightness(pct: u8) {
+    let clamped = pct.min(100);
+    if let Ok(mut s) = snap_arc().lock() {
+        s.brightness = clamped;
+    }
+    send_cmd(Cmd::SetBrightness(clamped));
+}
+
+pub fn set_wifi_radio(on: bool) {
+    if let Ok(mut s) = snap_arc().lock() {
+        s.wifi_on = on;
+    }
+    send_cmd(Cmd::SetWifiRadio(on));
+}
+
+pub fn set_bt_radio(on: bool) {
+    if let Ok(mut s) = snap_arc().lock() {
+        s.bt_on = on;
+    }
+    send_cmd(Cmd::SetBtRadio(on));
+}
+
+pub fn connect_wifi(ssid: String) {
+    send_cmd(Cmd::ConnectWifi(ssid));
+}
+
+pub fn disconnect_wifi() {
+    send_cmd(Cmd::DisconnectWifi);
+}
+
+pub fn media_action(action: MediaAction) {
+    send_cmd(Cmd::MediaAction(action));
+}
+
+// ============================================================================
+// Instant Main-Thread Controls
+// ============================================================================
+
+fn endpoint_volume_and_name() -> Option<(IAudioEndpointVolume, String)> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let ep: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        let mut name = String::new();
+        if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
+            if let Ok(mut pv) = store.GetValue(&PKEY_Device_FriendlyName) {
+                if let Ok(pwstr) = PropVariantToStringAlloc(&pv) {
+                    if !pwstr.is_null() {
+                        if let Ok(s) = pwstr.to_string() {
+                            name = s;
+                        }
+                        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                    }
+                }
+                let _ = PropVariantClear(&mut pv);
+            }
+        }
+        Some((ep, name))
+    }
+}
+
+pub fn read_volume() -> (f32, bool, String) {
+    let Some((ep, name)) = endpoint_volume_and_name() else {
+        return (0.5, false, "Speakers".to_string());
+    };
+    unsafe {
+        let vol = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5).clamp(0.0, 1.0);
+        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let dev = if name.is_empty() {
+            "Speakers".to_string()
+        } else {
+            name
+        };
+        (vol, muted, dev)
+    }
+}
+
+pub fn set_volume(level: f32) {
+    let clamped = level.clamp(0.0, 1.0);
+    if let Some((ep, _)) = endpoint_volume_and_name() {
+        unsafe {
+            let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+            if clamped > 0.0 {
+                let _ = ep.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+    if let Ok(mut s) = snap_arc().lock() {
+        s.volume = clamped;
+        if clamped > 0.0 {
+            s.muted = false;
+        }
+    }
+}
+
+pub fn set_muted(muted: bool) {
+    if let Some((ep, _)) = endpoint_volume_and_name() {
+        unsafe {
+            let _ = ep.SetMute(muted, std::ptr::null());
+        }
+    }
+    if let Ok(mut s) = snap_arc().lock() {
+        s.muted = muted;
+    }
+}
+
+pub fn toggle_mute() {
+    let (_, cur_muted, _) = read_volume();
+    set_muted(!cur_muted);
+}
+
+pub fn step_volume(delta: f32) {
+    let (cur, _, _) = read_volume();
+    set_volume((cur + delta).clamp(0.0, 1.0));
+}
+
+pub fn read_dark_mode() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return true;
+        }
+        let mut val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut typ = REG_VALUE_TYPE::default();
+        let res = RegQueryValueExW(
+            hkey,
+            w!("SystemUsesLightTheme"),
+            None,
+            Some(&mut typ),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res.is_ok() && typ == REG_DWORD {
+            val == 0
+        } else {
+            true
+        }
+    }
+}
+
+pub fn toggle_dark_mode() -> bool {
+    let now_dark = !read_dark_mode();
+    let light_val: u32 = if now_dark { 0 } else { 1 };
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_WRITE, &mut hkey).is_ok() {
+            let bytes = light_val.to_le_bytes();
+            let _ = RegSetValueExW(hkey, w!("AppsUseLightTheme"), 0, REG_DWORD, Some(&bytes));
+            let _ = RegSetValueExW(hkey, w!("SystemUsesLightTheme"), 0, REG_DWORD, Some(&bytes));
+            let _ = RegCloseKey(hkey);
+        }
+        let msg_str = w!("ImmersiveColorSet");
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(msg_str.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            500,
+            None,
+        );
+    }
+    if let Ok(mut s) = snap_arc().lock() {
+        s.dark_mode = now_dark;
+    }
+    now_dark
+}
+
+const GUID_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
+const GUID_BALANCED_ZERO: GUID = GUID::from_u128(0x00000000_0000_0000_0000_000000000000);
+const GUID_BALANCED_STD: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+type FnPowerGetEffectiveOverlayScheme = unsafe extern "system" fn(*mut GUID) -> u32;
+type FnPowerSetActiveOverlayScheme = unsafe extern "system" fn(*const GUID) -> u32;
+
+struct PowerOverlayFns {
+    get: Option<FnPowerGetEffectiveOverlayScheme>,
+    set: Option<FnPowerSetActiveOverlayScheme>,
+}
+
+static POWER_FNS: OnceLock<PowerOverlayFns> = OnceLock::new();
+
+fn power_fns() -> &'static PowerOverlayFns {
+    POWER_FNS.get_or_init(|| unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("powrprof.dll")) else {
+            return PowerOverlayFns { get: None, set: None };
+        };
+        let get = GetProcAddress(
+            hmod,
+            PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()),
+        )
+        .map(|p| std::mem::transmute::<_, FnPowerGetEffectiveOverlayScheme>(p));
+        let set = GetProcAddress(
+            hmod,
+            PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()),
+        )
+        .map(|p| std::mem::transmute::<_, FnPowerSetActiveOverlayScheme>(p));
+        PowerOverlayFns { get, set }
+    })
+}
+
+pub fn read_power_mode() -> PowerMode {
+    let Some(get_fn) = power_fns().get else {
+        return PowerMode::Balanced;
+    };
+    let mut guid = GUID::zeroed();
+    let status = unsafe { get_fn(&mut guid) };
+    if status != 0 {
+        return PowerMode::Balanced;
+    }
+    if guid == GUID_EFFICIENCY {
+        PowerMode::Efficiency
+    } else if guid == GUID_PERFORMANCE {
+        PowerMode::Performance
+    } else if guid == GUID_BALANCED_ZERO || guid == GUID_BALANCED_STD {
+        PowerMode::Balanced
+    } else {
+        PowerMode::Balanced
+    }
+}
+
+pub fn set_power_mode(mode: PowerMode) {
+    if let Some(set_fn) = power_fns().set {
+        let guid = match mode {
+            PowerMode::Efficiency => GUID_EFFICIENCY,
+            PowerMode::Balanced => GUID_BALANCED_ZERO,
+            PowerMode::Performance => GUID_PERFORMANCE,
+        };
+        unsafe {
+            let _ = set_fn(&guid);
+        }
+    }
+    if let Ok(mut s) = snap_arc().lock() {
+        s.power_mode = mode;
+    }
+}
+
+pub fn cycle_power_mode() -> PowerMode {
+    let next = match read_power_mode() {
+        PowerMode::Efficiency => PowerMode::Balanced,
+        PowerMode::Balanced => PowerMode::Performance,
+        PowerMode::Performance => PowerMode::Efficiency,
+    };
+    set_power_mode(next);
+    next
+}
+
+pub fn read_battery() -> (bool, u8, bool, Option<u32>) {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut sps).is_err() {
+            return (false, 100, false, None);
+        }
+    }
+    if (sps.BatteryFlag & 128) != 0 || sps.BatteryLifePercent == 255 {
+        return (false, 100, false, None);
+    }
+    let rem = if sps.BatteryLifeTime != u32::MAX {
+        Some(sps.BatteryLifeTime)
+    } else {
+        None
+    };
+    (
+        true,
+        sps.BatteryLifePercent.min(100),
+        sps.ACLineStatus == 1,
+        rem,
+    )
+}
+
+// ============================================================================
+// MTA Worker Thread
+// ============================================================================
+
+fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Shutdown => break,
+            Cmd::RefreshAll => {
+                refresh_radios();
+                refresh_wifi(false, &tx);
+                refresh_bluetooth();
+                refresh_brightness();
+                refresh_media();
+                notify_core(core_raw);
+            }
+            Cmd::RefreshWifi(scan) => {
+                refresh_radios();
+                refresh_wifi(scan, &tx);
+                notify_core(core_raw);
+            }
+            Cmd::RefreshBt => {
+                refresh_radios();
+                refresh_bluetooth();
+                notify_core(core_raw);
+            }
+            Cmd::SetBrightness(mut pct) => {
+                // Coalesce rapid slider updates
+                let mut extra_shutdown = false;
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        Cmd::SetBrightness(p) => pct = p,
+                        Cmd::Shutdown => {
+                            extra_shutdown = true;
+                            break;
+                        }
+                        other => {
+                            let _ = tx.send(other);
+                            break;
+                        }
+                    }
+                }
+                apply_brightness(pct);
+                if extra_shutdown {
+                    break;
+                }
+            }
+            Cmd::SetWifiRadio(on) => {
+                set_winrt_radio(RadioKind::WiFi, on);
+                refresh_radios();
+                refresh_wifi(false, &tx);
+                notify_core(core_raw);
+            }
+            Cmd::SetBtRadio(on) => {
+                set_winrt_radio(RadioKind::Bluetooth, on);
+                refresh_radios();
+                refresh_bluetooth();
+                notify_core(core_raw);
+            }
+            Cmd::ConnectWifi(ssid) => {
+                wlan_connect_ssid(&ssid);
+                thread::sleep(Duration::from_millis(600));
+                refresh_wifi(false, &tx);
+                notify_core(core_raw);
+            }
+            Cmd::DisconnectWifi => {
+                wlan_disconnect();
+                thread::sleep(Duration::from_millis(300));
+                refresh_wifi(false, &tx);
+                notify_core(core_raw);
+            }
+            Cmd::MediaAction(act) => {
+                perform_media_action(act);
+                thread::sleep(Duration::from_millis(120));
+                refresh_media();
+                notify_core(core_raw);
+            }
+        }
+    }
+
+    unsafe {
+        RoUninitialize();
+    }
+}
+
+fn notify_core(core_raw: isize) {
+    if core_raw != 0 {
+        let hwnd = HWND(core_raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_SYSCTRL_UPDATED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ============================================================================
+// Radios (WinRT Windows.Devices.Radios)
+// ============================================================================
+
+fn refresh_radios() {
+    let Ok(op) = Radio::GetRadiosAsync() else {
+        return;
+    };
+    let Ok(radios) = op.get() else {
+        return;
+    };
+    let mut wifi_avail = false;
+    let mut wifi_on = false;
+    let mut bt_avail = false;
+    let mut bt_on = false;
+
+    for radio in radios {
+        let Ok(kind) = radio.Kind() else { continue };
+        let Ok(state) = radio.State() else { continue };
+        let is_on = state == RadioState::On;
+        if kind == RadioKind::WiFi {
+            wifi_avail = true;
+            wifi_on = is_on;
+        } else if kind == RadioKind::Bluetooth {
+            bt_avail = true;
+            bt_on = is_on;
+        }
+    }
+
+    if let Ok(mut s) = snap_arc().lock() {
+        if wifi_avail {
+            s.wifi_available = true;
+            s.wifi_on = wifi_on;
+        }
+        if bt_avail {
+            s.bt_available = true;
+            s.bt_on = bt_on;
+        }
+    }
+}
+
+fn set_winrt_radio(target: RadioKind, on: bool) {
+    let Ok(op) = Radio::GetRadiosAsync() else {
+        return;
+    };
+    let Ok(radios) = op.get() else {
+        return;
+    };
+    let desired = if on { RadioState::On } else { RadioState::Off };
+    for radio in radios {
+        if radio.Kind() == Ok(target) {
+            if let Ok(set_op) = radio.SetStateAsync(desired) {
+                let _ = set_op.get();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Wi-Fi (wlanapi)
+// ============================================================================
+
+fn ssid_to_string(len: u32, raw: &[u8; 32]) -> String {
+    let n = (len as usize).min(32);
+    String::from_utf8_lossy(&raw[..n]).into_owned()
+}
+
+fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
+            if let Ok(mut s) = snap_arc().lock() {
+                s.wifi_scanning = false;
+            }
+            return;
+        }
+
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) != 0 || list_ptr.is_null() {
+            let _ = WlanCloseHandle(handle, None);
+            if let Ok(mut s) = snap_arc().lock() {
+                s.wifi_scanning = false;
+            }
+            return;
+        }
+
+        let count = (*list_ptr).dwNumberOfItems as usize;
+        if count == 0 {
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            if let Ok(mut s) = snap_arc().lock() {
+                s.wifi_available = false;
+                s.wifi_ssid = None;
+                s.wifi_networks.clear();
+                s.wifi_scanning = false;
+            }
+            return;
+        }
+
+        let iface = &(*list_ptr).InterfaceInfo[0];
+        let guid = iface.InterfaceGuid;
+
+        if trigger_scan {
+            let _ = WlanScan(handle, &guid, None, None, None);
+            let tx_delayed = tx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1500));
+                let _ = tx_delayed.send(Cmd::RefreshWifi(false));
+            });
+        }
+
+        // Query current connection
+        let mut cur_ssid: Option<String> = None;
+        let mut cur_signal: u8 = 0;
+        let mut data_size: u32 = 0;
+        let mut data_ptr: *mut c_void = std::ptr::null_mut();
+        if WlanQueryInterface(
+            handle,
+            &guid,
+            wlan_intf_opcode_current_connection,
+            None,
+            &mut data_size,
+            &mut data_ptr,
+            None,
+        ) == 0
+            && !data_ptr.is_null()
+        {
+            let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+            let dot = &attrs.wlanAssociationAttributes.dot11Ssid;
+            let s = ssid_to_string(dot.uSSIDLength, &dot.ucSSID);
+            if !s.is_empty() {
+                cur_ssid = Some(s);
+                cur_signal = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+            }
+            WlanFreeMemory(data_ptr);
+        }
+
+        // Available networks
+        let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        let mut dedup: HashMap<String, WifiNetwork> = HashMap::new();
+        if WlanGetAvailableNetworkList(
+            handle,
+            &guid,
+            WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+            None,
+            &mut net_list_ptr,
+        ) == 0
+            && !net_list_ptr.is_null()
+        {
+            let net_count = (*net_list_ptr).dwNumberOfItems as usize;
+            let nets_slice = std::slice::from_raw_parts(
+                (*net_list_ptr).Network.as_ptr(),
+                net_count,
+            );
+            for net in nets_slice {
+                let ssid = ssid_to_string(net.dot11Ssid.uSSIDLength, &net.dot11Ssid.ucSSID);
+                if ssid.is_empty() {
+                    continue;
+                }
+                let signal = net.wlanSignalQuality.min(100) as u8;
+                let secured = net.bSecurityEnabled.as_bool();
+                let connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0
+                    || cur_ssid.as_deref() == Some(ssid.as_str());
+                let has_profile = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
+
+                dedup
+                    .entry(ssid.clone())
+                    .and_modify(|e| {
+                        e.signal = e.signal.max(signal);
+                        e.connected |= connected;
+                        e.has_profile |= has_profile;
+                        e.secured |= secured;
+                    })
+                    .or_insert(WifiNetwork {
+                        ssid,
+                        signal,
+                        secured,
+                        connected,
+                        has_profile,
+                    });
+            }
+            WlanFreeMemory(net_list_ptr as *const c_void);
+        }
+
+        let mut networks: Vec<WifiNetwork> = dedup.into_values().collect();
+        networks.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.has_profile.cmp(&a.has_profile))
+                .then_with(|| b.signal.cmp(&a.signal))
+                .then_with(|| a.ssid.cmp(&b.ssid))
+        });
+
+        WlanFreeMemory(list_ptr as *const c_void);
+        let _ = WlanCloseHandle(handle, None);
+
+        if let Ok(mut s) = snap_arc().lock() {
+            s.wifi_available = true;
+            s.wifi_ssid = cur_ssid;
+            s.wifi_signal = cur_signal;
+            s.wifi_networks = networks;
+            if !trigger_scan {
+                s.wifi_scanning = false;
+            }
+        }
+    }
+}
+
+fn wlan_connect_ssid(ssid: &str) {
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
+            return;
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            if (*list_ptr).dwNumberOfItems > 0 {
+                let guid = (*list_ptr).InterfaceInfo[0].InterfaceGuid;
+                // Find matching profile name from available networks
+                let mut profile_wide: Option<Vec<u16>> = None;
+                let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+                if WlanGetAvailableNetworkList(
+                    handle,
+                    &guid,
+                    WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+                    None,
+                    &mut net_list_ptr,
+                ) == 0
+                    && !net_list_ptr.is_null()
+                {
+                    let net_count = (*net_list_ptr).dwNumberOfItems as usize;
+                    let nets: &[WLAN_AVAILABLE_NETWORK] = std::slice::from_raw_parts(
+                        (*net_list_ptr).Network.as_ptr(),
+                        net_count,
+                    );
+                    for net in nets {
+                        let s = ssid_to_string(net.dot11Ssid.uSSIDLength, &net.dot11Ssid.ucSSID);
+                        if s == ssid && (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 {
+                            let end = net
+                                .strProfileName
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(net.strProfileName.len());
+                            let mut w: Vec<u16> = net.strProfileName[..end].to_vec();
+                            w.push(0);
+                            profile_wide = Some(w);
+                            break;
+                        }
+                    }
+                    WlanFreeMemory(net_list_ptr as *const c_void);
+                }
+
+                let wide = profile_wide.unwrap_or_else(|| {
+                    OsStr::new(ssid).encode_wide().chain(Some(0)).collect()
+                });
+                let params = WLAN_CONNECTION_PARAMETERS {
+                    wlanConnectionMode: wlan_connection_mode_profile,
+                    strProfile: PCWSTR(wide.as_ptr()),
+                    pDot11Ssid: std::ptr::null_mut(),
+                    pDesiredBssidList: std::ptr::null_mut(),
+                    dot11BssType: Default::default(),
+                    dwFlags: 0,
+                };
+                let _ = WlanConnect(handle, &guid, &params, None);
+            }
+            WlanFreeMemory(list_ptr as *const c_void);
+        }
+        let _ = WlanCloseHandle(handle, None);
+    }
+}
+
+fn wlan_disconnect() {
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
+            return;
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            if (*list_ptr).dwNumberOfItems > 0 {
+                let guid = (*list_ptr).InterfaceInfo[0].InterfaceGuid;
+                let _ = WlanDisconnect(handle, &guid, None);
+            }
+            WlanFreeMemory(list_ptr as *const c_void);
+        }
+        let _ = WlanCloseHandle(handle, None);
+    }
+}
+
+// ============================================================================
+// Bluetooth (BluetoothAPIs)
+// ============================================================================
+
+fn infer_bt_kind(name: &str) -> BtDeviceKind {
+    let low = name.to_ascii_lowercase();
+    if [
+        "buds", "airpods", "pods", "r50i", "ear", "headphone", "headset", "tws", "wh-", "wf-",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        BtDeviceKind::Earbuds
+    } else if [
+        "speaker", "select", "jbl", "bose", "boom", "soundbar", "flip", "charge", "motion",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        BtDeviceKind::Speaker
+    } else if low.contains("mouse") || low.contains("trackpad") {
+        BtDeviceKind::Mouse
+    } else if low.contains("keyboard") || low.contains("kbd") || low.contains("keychron") {
+        BtDeviceKind::Keyboard
+    } else if [
+        "phone", "iphone", "galaxy", "pixel", "note", "redmi", "poco",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        BtDeviceKind::Phone
+    } else {
+        BtDeviceKind::Generic
+    }
+}
+
+fn normalize_bt_name(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    for suffix in [
+        " hands-free hf audio",
+        " hands-free ag",
+        " hands-free",
+        " avrcp transport",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    s
+}
+
+fn parse_bt_mac_from_instance_id(id: &str) -> Option<u64> {
+    if let Some(idx) = id.find("DEV_") {
+        let rest = &id[idx + 4..];
+        let hex: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .take(12)
+            .collect();
+        if hex.len() == 12 {
+            if let Ok(v) = u64::from_str_radix(&hex, 16) {
+                if v != 0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    for tok in id.split(['\\', '&', '_']) {
+        if tok.len() == 12 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(v) = u64::from_str_radix(tok, 16) {
+                if v != 0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+struct PnpBtInfo {
+    container_to_mac: HashMap<u128, u64>,
+    container_to_bat: HashMap<u128, u8>,
+    mac_to_bat: HashMap<u64, u8>,
+    name_to_bat: HashMap<String, u8>,
+    ble_connected: Vec<(u64, String, Option<u8>)>,
+}
+
+const DEVPKEY_BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
+    pid: 2,
+};
+
+const DEVPKEY_DEVICE_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x83DA6326_97A6_4088_9453_A1923F573B29),
+    pid: 15,
+};
+
+unsafe fn read_devprop_bytes(
+    hdevinfo: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_info: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+    buf: &mut [u8],
+) -> Option<(DEVPROPTYPE, usize)> {
+    let mut prop_type = DEVPROPTYPE::default();
+    let mut req_size = 0u32;
+    if SetupDiGetDevicePropertyW(
+        hdevinfo,
+        dev_info,
+        key,
+        &mut prop_type,
+        Some(buf),
+        Some(&mut req_size),
+        0,
+    )
+    .is_ok()
+    {
+        Some((prop_type, (req_size as usize).min(buf.len())))
+    } else {
+        None
+    }
+}
+
+fn read_pnp_bt_info() -> PnpBtInfo {
+    let mut out = PnpBtInfo {
+        container_to_mac: HashMap::new(),
+        container_to_bat: HashMap::new(),
+        mac_to_bat: HashMap::new(),
+        name_to_bat: HashMap::new(),
+        ble_connected: Vec::new(),
+    };
+
+    unsafe {
+        let Ok(hdevinfo) = SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT)
+        else {
+            return out;
+        };
+
+        let mut idx = 0u32;
+        let mut dev_info = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut id_buf = [0u16; 512];
+        let mut prop_buf = [0u8; 512];
+
+        while SetupDiEnumDeviceInfo(hdevinfo, idx, &mut dev_info).is_ok() {
+            idx += 1;
+            let mut req_chars = 0u32;
+            if SetupDiGetDeviceInstanceIdW(
+                hdevinfo,
+                &dev_info,
+                Some(&mut id_buf),
+                Some(&mut req_chars),
+            )
+            .is_err()
+            {
+                dev_info = SP_DEVINFO_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                    ..Default::default()
+                };
+                continue;
+            }
+            let len = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+            let inst_id = String::from_utf16_lossy(&id_buf[..len]);
+            if !inst_id.starts_with("BTH") {
+                dev_info = SP_DEVINFO_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                    ..Default::default()
+                };
+                continue;
+            }
+
+            let mac = parse_bt_mac_from_instance_id(&inst_id);
+
+            let container_id: Option<u128> = read_devprop_bytes(
+                hdevinfo,
+                &dev_info,
+                &DEVPKEY_Device_ContainerId,
+                &mut prop_buf,
+            )
+            .and_then(|(pt, sz)| {
+                if pt == DEVPROP_TYPE_GUID && sz >= 16 {
+                    let g = std::ptr::read_unaligned(prop_buf.as_ptr() as *const GUID);
+                    Some(g.to_u128())
+                } else {
+                    None
+                }
+            });
+
+            let friendly_name: Option<String> = read_devprop_bytes(
+                hdevinfo,
+                &dev_info,
+                &DEVPKEY_Device_FriendlyName,
+                &mut prop_buf,
+            )
+            .and_then(|(pt, sz)| {
+                if pt == DEVPROP_TYPE_STRING && sz >= 2 {
+                    let u16_slice = std::slice::from_raw_parts(
+                        prop_buf.as_ptr() as *const u16,
+                        sz / 2,
+                    );
+                    let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+                    let s = String::from_utf16_lossy(&u16_slice[..end]).trim().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                } else {
+                    None
+                }
+            });
+
+            let is_connected = read_devprop_bytes(
+                hdevinfo,
+                &dev_info,
+                &DEVPKEY_DEVICE_IS_CONNECTED,
+                &mut prop_buf,
+            )
+            .map(|(pt, sz)| pt == DEVPROP_TYPE_BOOLEAN && sz >= 1 && prop_buf[0] != 0)
+            .unwrap_or(false);
+
+            let bat_pct: Option<u8> = read_devprop_bytes(
+                hdevinfo,
+                &dev_info,
+                &DEVPKEY_BLUETOOTH_BATTERY,
+                &mut prop_buf,
+            )
+            .and_then(|(pt, sz)| {
+                if pt == DEVPROP_TYPE_BYTE && sz >= 1 && prop_buf[0] <= 100 {
+                    Some(prop_buf[0])
+                } else {
+                    None
+                }
+            });
+
+            if let (Some(cid), Some(m)) = (container_id, mac) {
+                out.container_to_mac.insert(cid, m);
+            }
+            if let Some(pct) = bat_pct {
+                if let Some(m) = mac {
+                    out.mac_to_bat.insert(m, pct);
+                }
+                if let Some(cid) = container_id {
+                    out.container_to_bat.insert(cid, pct);
+                }
+                if let Some(ref name) = friendly_name {
+                    let norm = normalize_bt_name(name);
+                    if !norm.is_empty() {
+                        out.name_to_bat.insert(norm, pct);
+                    }
+                }
+            }
+
+            if inst_id.starts_with(r"BTHLE\DEV_") && is_connected {
+                if let (Some(m), Some(name)) = (mac, friendly_name) {
+                    out.ble_connected.push((m, name, bat_pct));
+                }
+            }
+
+            dev_info = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+        }
+
+        let _ = SetupDiDestroyDeviceInfoList(hdevinfo);
+    }
+
+    out
+}
+
+fn refresh_bluetooth() {
+    let pnp = read_pnp_bt_info();
+    let mac_to_container: HashMap<u64, u128> = pnp
+        .container_to_mac
+        .iter()
+        .map(|(&cid, &mac)| (mac, cid))
+        .collect();
+
+    let lookup_bat = |mac: u64, name: &str| -> Option<u8> {
+        pnp.mac_to_bat
+            .get(&mac)
+            .copied()
+            .or_else(|| {
+                mac_to_container
+                    .get(&mac)
+                    .and_then(|cid| pnp.container_to_bat.get(cid).copied())
+            })
+            .or_else(|| {
+                let norm = normalize_bt_name(name);
+                pnp.name_to_bat.get(&norm).copied()
+            })
+    };
+
+    unsafe {
+        let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+        };
+        let mut h_radio = HANDLE::default();
+        let has_radio = match BluetoothFindFirstRadio(&radio_params, &mut h_radio) {
+            Ok(h_find) => {
+                if !h_radio.is_invalid() {
+                    let _ = CloseHandle(h_radio);
+                }
+                let _ = BluetoothFindRadioClose(h_find);
+                true
+            }
+            Err(_) => false,
+        };
+
+        let mut devices = Vec::new();
+        let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+            fReturnAuthenticated: true.into(),
+            fReturnRemembered: true.into(),
+            fReturnUnknown: false.into(),
+            fReturnConnected: true.into(),
+            fIssueInquiry: false.into(),
+            cTimeoutMultiplier: 0,
+            hRadio: HANDLE::default(),
+        };
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        if let Ok(h_dev_find) = BluetoothFindFirstDevice(&search, &mut info) {
+            loop {
+                let end = info
+                    .szName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szName.len());
+                let name = String::from_utf16_lossy(&info.szName[..end]).trim().to_string();
+                if !name.is_empty() {
+                    let addr = info.Address.Anonymous.ullLong;
+                    let bat = lookup_bat(addr, &name);
+                    let kind = infer_bt_kind(&name);
+                    devices.push(BtDevice {
+                        name,
+                        connected: info.fConnected.as_bool(),
+                        address: addr,
+                        battery_pct: bat,
+                        kind,
+                    });
+                }
+                info = BLUETOOTH_DEVICE_INFO {
+                    dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                    ..Default::default()
+                };
+                if BluetoothFindNextDevice(h_dev_find, &mut info).is_err() {
+                    break;
+                }
+            }
+            let _ = BluetoothFindDeviceClose(h_dev_find);
+        }
+
+        for (addr, name, ble_bat) in pnp.ble_connected {
+            if devices.iter().any(|d| d.address == addr) {
+                continue;
+            }
+            let bat = ble_bat.or_else(|| lookup_bat(addr, &name));
+            let kind = infer_bt_kind(&name);
+            devices.push(BtDevice {
+                name,
+                connected: true,
+                address: addr,
+                battery_pct: bat,
+                kind,
+            });
+        }
+
+        devices.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.battery_pct.is_some().cmp(&a.battery_pct.is_some()))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+
+        if let Ok(mut s) = snap_arc().lock() {
+            if has_radio {
+                s.bt_available = true;
+            }
+            s.bt_devices = devices;
+        }
+    }
+}
+
+// ============================================================================
+// Brightness (LCD IOCTL -> WMI root\WMI -> DXVA2 physical monitor)
+// ============================================================================
+
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct DisplayBrightness {
+    display_policy: u8,
+    ac_brightness: u8,
+    dc_brightness: u8,
+}
+
+fn lcd_read_brightness() -> Option<u8> {
+    unsafe {
+        let h = CreateFileW(
+            w!(r"\\.\LCD"),
+            0x8000_0000 | 0x4000_0000, // GENERIC_READ | GENERIC_WRITE
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let mut db = DisplayBrightness::default();
+        let mut bytes: u32 = 0;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            None,
+            0,
+            Some(&mut db as *mut DisplayBrightness as *mut c_void),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            let v = if db.display_policy == 2 {
+                db.dc_brightness
+            } else {
+                db.ac_brightness
+            };
+            Some(v.min(100))
+        } else {
+            None
+        }
+    }
+}
+
+fn lcd_set_brightness(pct: u8) -> bool {
+    unsafe {
+        let Ok(h) = CreateFileW(
+            w!(r"\\.\LCD"),
+            0x8000_0000 | 0x4000_0000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) else {
+            return false;
+        };
+        let db = DisplayBrightness {
+            display_policy: 3,
+            ac_brightness: pct,
+            dc_brightness: pct,
+        };
+        let mut bytes: u32 = 0;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+            Some(&db as *const DisplayBrightness as *const c_void),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            None,
+            0,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+fn wmi_connect() -> Option<IWbemServices> {
+    unsafe {
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let svc = locator
+            .ConnectServer(
+                &BSTR::from(r"root\WMI"),
+                &BSTR::default(),
+                &BSTR::default(),
+                &BSTR::default(),
+                0,
+                &BSTR::default(),
+                None,
+            )
+            .ok()?;
+        let _ = CoSetProxyBlanket(
+            &svc,
+            10, // RPC_C_AUTHN_WINNT
+            0,  // RPC_C_AUTHZ_NONE
+            None,
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        );
+        Some(svc)
+    }
+}
+
+fn wmi_read_brightness() -> Option<(u8, String)> {
+    let svc = wmi_connect()?;
+    unsafe {
+        let enumerator = svc
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT CurrentBrightness, InstanceName FROM WmiMonitorBrightness"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+        let mut objs: [Option<IWbemClassObject>; 1] = [None];
+        let mut returned: u32 = 0;
+        if enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned).is_err() || returned == 0 {
+            return None;
+        }
+        let obj = objs[0].as_ref()?;
+        let mut val = VARIANT::default();
+        obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None).ok()?;
+        let pct = u16::try_from(&val).ok()?.min(100) as u8;
+        let mut inst_val = VARIANT::default();
+        let inst = if obj.Get(w!("InstanceName"), 0, &mut inst_val, None, None).is_ok() {
+            BSTR::try_from(&inst_val).map(|b| b.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some((pct, inst))
+    }
+}
+
+fn wmi_set_brightness(pct: u8) -> bool {
+    let Some((_, inst_name)) = wmi_read_brightness() else {
+        return false;
+    };
+    if inst_name.is_empty() {
+        return false;
+    }
+    let Some(svc) = wmi_connect() else {
+        return false;
+    };
+    unsafe {
+        let mut class_obj: Option<IWbemClassObject> = None;
+        if svc
+            .GetObject(
+                &BSTR::from("WmiMonitorBrightnessMethods"),
+                Default::default(),
+                None,
+                Some(&mut class_obj),
+                None,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let Some(cls) = class_obj else {
+            return false;
+        };
+        let mut in_sig: Option<IWbemClassObject> = None;
+        if cls
+            .GetMethod(w!("WmiSetBrightness"), 0, &mut in_sig, std::ptr::null_mut())
+            .is_err()
+        {
+            return false;
+        }
+        let Some(sig) = in_sig else {
+            return false;
+        };
+        let Ok(in_inst) = sig.SpawnInstance(0) else {
+            return false;
+        };
+        let timeout_var = VARIANT::from(0u32);
+        let bright_var = VARIANT::from(pct);
+        if in_inst.Put(w!("Timeout"), 0, &timeout_var, 0).is_err()
+            || in_inst.Put(w!("Brightness"), 0, &bright_var, 0).is_err()
+        {
+            return false;
+        }
+        let obj_path = format!(
+            "WmiMonitorBrightnessMethods.InstanceName='{}'",
+            inst_name.replace('\'', "''")
+        );
+        svc.ExecMethod(
+            &BSTR::from(obj_path),
+            &BSTR::from("WmiSetBrightness"),
+            Default::default(),
+            None,
+            &in_inst,
+            None,
+            None,
+        )
+        .is_ok()
+    }
+}
+
+fn dxva_read_brightness() -> Option<u8> {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut count: u32 = 0;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
+            return None;
+        }
+        let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+        if GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons).is_err() {
+            return None;
+        }
+        let mut min = 0u32;
+        let mut cur = 0u32;
+        let mut max = 100u32;
+        let ok = GetMonitorBrightness(mons[0].hPhysicalMonitor, &mut min, &mut cur, &mut max) != 0;
+        let _ = DestroyPhysicalMonitors(&mons);
+        if ok && max > min {
+            let pct = (((cur.saturating_sub(min)) as f32 / (max - min) as f32) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            Some(pct)
+        } else {
+            None
+        }
+    }
+}
+
+fn dxva_set_brightness(pct: u8) -> bool {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut count: u32 = 0;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
+            return false;
+        }
+        let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+        if GetPhysicalMonitorsFromHMONITOR(hmon, &mut mons).is_err() {
+            return false;
+        }
+        let mut any_ok = false;
+        for m in &mons {
+            let mut min = 0u32;
+            let mut cur = 0u32;
+            let mut max = 100u32;
+            if GetMonitorBrightness(m.hPhysicalMonitor, &mut min, &mut cur, &mut max) != 0
+                && max > min
+            {
+                let target = min + (((max - min) as f32 * (pct as f32 / 100.0)).round() as u32);
+                if SetMonitorBrightness(m.hPhysicalMonitor, target.clamp(min, max)) != 0 {
+                    any_ok = true;
+                }
+            }
+        }
+        let _ = DestroyPhysicalMonitors(&mons);
+        any_ok
+    }
+}
+
+fn refresh_brightness() {
+    let val = lcd_read_brightness()
+        .or_else(|| wmi_read_brightness().map(|(v, _)| v))
+        .or_else(dxva_read_brightness);
+    if let Ok(mut s) = snap_arc().lock() {
+        match val {
+            Some(v) => {
+                s.brightness_available = true;
+                s.brightness = v;
+            }
+            None => {
+                s.brightness_available = false;
+            }
+        }
+    }
+}
+
+fn apply_brightness(pct: u8) {
+    let _ = lcd_set_brightness(pct) || wmi_set_brightness(pct) || dxva_set_brightness(pct);
+}
+
+// ============================================================================
+// Media Session (WinRT GlobalSystemMediaTransportControlsSessionManager)
+// ============================================================================
+
+fn refresh_media() {
+    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        return;
+    };
+    let Ok(mgr) = op.get() else {
+        return;
+    };
+    let Ok(session) = mgr.GetCurrentSession() else {
+        if let Ok(mut s) = snap_arc().lock() {
+            s.media_available = false;
+            s.media_title.clear();
+            s.media_artist.clear();
+            s.media_playing = false;
+        }
+        return;
+    };
+
+    let mut title = String::new();
+    let mut artist = String::new();
+    if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
+        if let Ok(props) = props_op.get() {
+            if let Ok(t) = props.Title() {
+                title = t.to_string();
+            }
+            if let Ok(a) = props.Artist() {
+                artist = a.to_string();
+            }
+        }
+    }
+    let playing = session
+        .GetPlaybackInfo()
+        .and_then(|pi| pi.PlaybackStatus())
+        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false);
+
+    if let Ok(mut s) = snap_arc().lock() {
+        s.media_available = !title.is_empty() || !artist.is_empty();
+        s.media_title = title;
+        s.media_artist = artist;
+        s.media_playing = playing;
+    }
+}
+
+fn perform_media_action(action: MediaAction) {
+    let handled = (|| -> Option<bool> {
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()?
+            .get()
+            .ok()?;
+        let session = mgr.GetCurrentSession().ok()?;
+        let res = match action {
+            MediaAction::Prev => session.TrySkipPreviousAsync().ok()?.get().ok()?,
+            MediaAction::PlayPause => session.TryTogglePlayPauseAsync().ok()?.get().ok()?,
+            MediaAction::Next => session.TrySkipNextAsync().ok()?.get().ok()?,
+        };
+        Some(res)
+    })()
+    .unwrap_or(false);
+
+    if !handled {
+        let vk = match action {
+            MediaAction::Prev => VK_MEDIA_PREV_TRACK,
+            MediaAction::PlayPause => VK_MEDIA_PLAY_PAUSE,
+            MediaAction::Next => VK_MEDIA_NEXT_TRACK,
+        };
+        send_media_key(vk);
+    }
+}
+
+fn send_media_key(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: INJECT_MAGIC,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECT_MAGIC,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}

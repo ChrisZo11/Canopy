@@ -4,9 +4,11 @@ mod about;
 mod activate;
 mod appindex;
 mod applemenu;
+mod appmenu;
 mod config;
 mod crash;
 mod dock;
+mod flyout;
 mod forcequit;
 mod frameclock;
 mod gfx;
@@ -17,6 +19,8 @@ mod msg;
 mod runtime;
 mod spotlight;
 mod switcher;
+mod sysctrl;
+mod systray;
 mod taskbar;
 mod theme;
 mod tracker;
@@ -27,10 +31,12 @@ use crate::config::Config;
 use crate::msg::{
     HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_TASKBAR_GUARD,
     TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME,
-    WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG,
-    WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
+    WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_OPEN_APP_SUBMENU,
+    WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT,
+    WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
     WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
-    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
+    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_SYSCTRL_UPDATED, WM_APP_SYSTRAY_UPDATED,
+    WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
 };
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
@@ -62,6 +68,11 @@ enum DemoMode {
     About,
     Spotlight,
     Switcher,
+    ControlCenter,
+    Wifi,
+    Calendar,
+    Battery,
+    AppTray,
 }
 
 static DEMO_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -118,6 +129,11 @@ fn main() {
             Some("about") => DemoMode::About,
             Some("spotlight") => DemoMode::Spotlight,
             Some("switcher") => DemoMode::Switcher,
+            Some("controlcenter") => DemoMode::ControlCenter,
+            Some("wifi") => DemoMode::Wifi,
+            Some("calendar") => DemoMode::Calendar,
+            Some("battery") => DemoMode::Battery,
+            Some("apptray") => DemoMode::AppTray,
             _ => DemoMode::None,
         }
     } else {
@@ -129,6 +145,11 @@ fn main() {
             DemoMode::About => 1,
             DemoMode::Spotlight => 2,
             DemoMode::Switcher => 3,
+            DemoMode::ControlCenter => 4,
+            DemoMode::Wifi => 5,
+            DemoMode::Calendar => 6,
+            DemoMode::Battery => 7,
+            DemoMode::AppTray => 8,
         },
         Ordering::Release,
     );
@@ -199,11 +220,19 @@ fn main() {
         taskbar::hide();
     }
 
+    sysctrl::init(core_hwnd);
+
     if let Err(e) = dock::init(&cfg) {
         log::error!("Failed to initialize dock: {e}");
     }
     if let Err(e) = menubar::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize menu bar: {e}");
+    }
+    if let Err(e) = flyout::init(&cfg, core_hwnd) {
+        log::error!("Failed to initialize flyout: {e}");
+    }
+    if let Err(e) = systray::init(core_hwnd) {
+        log::error!("Failed to initialize systray: {e}");
     }
     if let Err(e) = spotlight::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize spotlight: {e}");
@@ -238,12 +267,15 @@ fn main() {
     // Clean shutdown
     frameclock::stop();
     hooks::uninstall();
+    systray::destroy();
+    flyout::destroy();
     spotlight::destroy();
     switcher::destroy();
     menubar::destroy();
     dock::destroy();
     forcequit::destroy();
     about::destroy();
+    sysctrl::shutdown();
     tracker::uninstall_hooks();
     CORE.with(|c| {
         if let Some(mut state) = c.borrow_mut().take() {
@@ -307,6 +339,9 @@ unsafe extern "system" fn core_wndproc(
 ) -> LRESULT {
     let tb_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
     if tb_created != 0 && msg == tb_created {
+        if systray::is_recent_self_broadcast() {
+            return LRESULT(0);
+        }
         let hide = CORE
             .with(|c| c.borrow().as_ref().map(|s| s.cfg.hide_taskbar).unwrap_or(false));
         if hide {
@@ -314,6 +349,7 @@ unsafe extern "system" fn core_wndproc(
         }
         dock::reregister_appbar();
         menubar::reregister_appbar();
+        systray::on_explorer_restarted();
         return LRESULT(0);
     }
 
@@ -355,6 +391,11 @@ unsafe extern "system" fn core_wndproc(
                         }
                         2 => spotlight::show_demo(),
                         3 => switcher::show_demo(),
+                        4 => flyout::show_demo(flyout::FlyoutKind::ControlCenter),
+                        5 => flyout::show_demo(flyout::FlyoutKind::Wifi),
+                        6 => flyout::show_demo(flyout::FlyoutKind::Calendar),
+                        7 => flyout::show_demo(flyout::FlyoutKind::Battery),
+                        8 => flyout::show_demo(flyout::FlyoutKind::AppTray),
                         _ => {}
                     }
                 }
@@ -403,6 +444,23 @@ unsafe extern "system" fn core_wndproc(
         }
         WM_APP_OPEN_APPLE_MENU => {
             menubar::open_apple_menu_from_core();
+            LRESULT(0)
+        }
+        WM_APP_OPEN_APP_SUBMENU => {
+            menubar::open_app_submenu_from_core();
+            LRESULT(0)
+        }
+        WM_APP_OPEN_MENUBAR_MENU => {
+            menubar::open_context_menu_from_core();
+            LRESULT(0)
+        }
+        WM_APP_SYSCTRL_UPDATED => {
+            menubar::on_sysctrl_updated();
+            flyout::on_sysctrl_updated();
+            LRESULT(0)
+        }
+        WM_APP_SYSTRAY_UPDATED => {
+            flyout::on_systray_updated();
             LRESULT(0)
         }
         WM_APP_SHOW_ABOUT => {
@@ -471,6 +529,7 @@ unsafe extern "system" fn core_wndproc(
                     if let Some(cfg) = cfg {
                         about::on_theme_changed(&cfg);
                         spotlight::on_theme_changed(&cfg);
+                        flyout::on_theme_changed(&cfg);
                     }
                 }
             }
@@ -531,6 +590,7 @@ fn apply_new_config(new_cfg: Config) {
         dock::apply_config(&cfg);
         hooks::apply_config(&cfg);
         spotlight::on_theme_changed(&cfg);
+        flyout::on_theme_changed(&cfg);
         if let Some(h) = core_hwnd {
             menubar::apply_config(&cfg, h);
         }
