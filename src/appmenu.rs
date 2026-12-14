@@ -2,7 +2,6 @@ use crate::activate;
 use crate::msg::{
     INJECT_MAGIC, WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_TOGGLE_SPOTLIGHT,
 };
-use crate::tray;
 use std::thread;
 use std::time::Duration;
 use windows::core::w;
@@ -144,7 +143,7 @@ pub fn show(
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_SPOTLIGHT, w!("Spotlight Search"));
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_APP, w!("App Help\tF1"));
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_EDIT_CFG, w!("Edit Canopy Config"));
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_EDIT_CFG, w!("Canopy Settings…"));
                 let _ = AppendMenuW(hmenu, MF_STRING, CMD_HELP_ABOUT, w!("About This PC"));
             }
         }
@@ -218,7 +217,7 @@ pub fn show(
                 let _ = PostMessageW(core_hwnd, WM_APP_TOGGLE_SPOTLIGHT, WPARAM(0), LPARAM(0));
             }
             CMD_HELP_APP => send_combo(target_hwnd, &[], VK_F1),
-            CMD_HELP_EDIT_CFG => tray::open_config_in_editor(),
+            CMD_HELP_EDIT_CFG => crate::launcher_ui::open_or_focus_launcher(),
             CMD_HELP_ABOUT => {
                 let _ = PostMessageW(core_hwnd, WM_APP_SHOW_ABOUT, WPARAM(0), LPARAM(0));
             }

@@ -19,9 +19,10 @@ use windows::Win32::Devices::Bluetooth::{
     BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
-    SP_DEVINFO_DATA,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
@@ -61,7 +62,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    BatteryInformation, BatteryManufactureDate, BatteryTemperature, GetSystemPowerStatus,
+    BATTERY_CAPACITY_RELATIVE, BATTERY_CHARGING, BATTERY_CRITICAL, BATTERY_DISCHARGING,
+    BATTERY_INFORMATION, BATTERY_MANUFACTURE_DATE, BATTERY_POWER_ON_LINE,
+    BATTERY_QUERY_INFORMATION, BATTERY_STATUS, BATTERY_SYSTEM_BATTERY, BATTERY_TAG_INVALID,
+    BATTERY_UNKNOWN_CAPACITY, BATTERY_UNKNOWN_RATE, BATTERY_UNKNOWN_VOLTAGE, BATTERY_WAIT_STATUS,
+    GUID_DEVICE_BATTERY, IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_STATUS,
+    IOCTL_BATTERY_QUERY_TAG, SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_WRITE, REG_DWORD, REG_VALUE_TYPE,
@@ -131,6 +140,45 @@ pub struct BtDevice {
     pub kind: BtDeviceKind,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatteryDetails {
+    pub available: bool,
+    pub capacity_relative: bool,
+    pub current_capacity_mwh: Option<u32>,
+    pub full_charge_capacity_mwh: Option<u32>,
+    pub design_capacity_mwh: Option<u32>,
+    pub health_pct: Option<f32>,
+    pub charge_pct_precise: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub manufacture_date: Option<(u16, u8, u8)>, // (year, month, day)
+    pub temperature_c: Option<f32>,
+    /// Signed milliwatts: > 0 charging, < 0 discharging, 0 idle
+    pub rate_mw: Option<i32>,
+    pub voltage_mv: Option<u32>,
+    pub power_online: bool,
+    pub charging: bool,
+    pub discharging: bool,
+    pub critical: bool,
+}
+
+impl BatteryDetails {
+    pub fn status_label(&self) -> &'static str {
+        if self.critical {
+            "Critical"
+        } else if let Some(h) = self.health_pct {
+            if h >= 80.0 {
+                "Good"
+            } else if h >= 60.0 {
+                "Fair"
+            } else {
+                "Poor"
+            }
+        } else {
+            "Good"
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemSnapshot {
     pub wifi_available: bool,
@@ -154,6 +202,7 @@ pub struct SystemSnapshot {
     pub battery_pct: u8,
     pub battery_charging: bool,
     pub battery_remaining_secs: Option<u32>,
+    pub battery_details: BatteryDetails,
     pub media_available: bool,
     pub media_title: String,
     pub media_artist: String,
@@ -184,6 +233,7 @@ impl Default for SystemSnapshot {
             battery_pct: 100,
             battery_charging: false,
             battery_remaining_secs: None,
+            battery_details: BatteryDetails::default(),
             media_available: false,
             media_title: String::new(),
             media_artist: String::new(),
@@ -196,6 +246,7 @@ enum Cmd {
     RefreshAll,
     RefreshWifi(bool),
     RefreshBt,
+    RefreshBattery,
     SetBrightness(u8),
     SetWifiRadio(bool),
     SetBtRadio(bool),
@@ -310,6 +361,10 @@ pub fn request_wifi_refresh(trigger_scan: bool) {
 
 pub fn request_bt_refresh() {
     send_cmd(Cmd::RefreshBt);
+}
+
+pub fn request_battery_refresh() {
+    send_cmd(Cmd::RefreshBattery);
 }
 
 pub fn set_brightness(pct: u8) {
@@ -602,6 +657,359 @@ pub fn read_battery() -> (bool, u8, bool, Option<u32>) {
     )
 }
 
+fn parse_temperature_dk(raw_dk: u32) -> Option<f32> {
+    // Valid ACPI thermal range in tenths of Kelvin: -30.0 C (2432 dK) to +110.0 C (3832 dK)
+    if !(2432..=3832).contains(&raw_dk) {
+        return None;
+    }
+    Some((raw_dk as f32 / 10.0) - 273.15)
+}
+
+fn parse_manufacture_date(d: BATTERY_MANUFACTURE_DATE) -> Option<(u16, u8, u8)> {
+    if (1995..=2100).contains(&d.Year) && (1..=12).contains(&d.Month) && (1..=31).contains(&d.Day)
+    {
+        Some((d.Year, d.Month, d.Day))
+    } else {
+        None
+    }
+}
+
+fn normalize_rate_mw(raw_rate: i32, power_state: u32) -> Option<i32> {
+    if raw_rate == BATTERY_UNKNOWN_RATE as i32 || raw_rate.saturating_abs() > 500_000 {
+        return None;
+    }
+    let charging = (power_state & BATTERY_CHARGING) != 0;
+    let discharging = (power_state & BATTERY_DISCHARGING) != 0;
+    if discharging && !charging && raw_rate > 0 {
+        Some(-raw_rate)
+    } else if charging && !discharging && raw_rate < 0 {
+        Some(-raw_rate)
+    } else {
+        Some(raw_rate)
+    }
+}
+
+fn compute_health_pct(full: Option<u32>, design: Option<u32>) -> Option<f32> {
+    let (Some(f), Some(d)) = (full, design) else {
+        return None;
+    };
+    if f == 0 || d == 0 {
+        return None;
+    }
+    let pct = (f as f32 / d as f32) * 100.0;
+    if pct > 150.0 {
+        None
+    } else {
+        Some(pct)
+    }
+}
+
+fn compute_charge_pct(current: Option<u32>, full: Option<u32>) -> Option<f32> {
+    let (Some(c), Some(f)) = (current, full) else {
+        return None;
+    };
+    if f == 0 {
+        return None;
+    }
+    let pct = (c as f32 / f as f32) * 100.0;
+    if pct > 115.0 {
+        None
+    } else {
+        Some(pct.clamp(0.0, 100.0))
+    }
+}
+
+fn query_single_battery(h: HANDLE) -> Option<(BATTERY_INFORMATION, Option<BATTERY_STATUS>, Option<f32>, Option<(u16, u8, u8)>)> {
+    unsafe {
+        let wait_timeout: u32 = 0;
+        let mut tag: u32 = BATTERY_TAG_INVALID;
+        let mut bytes: u32 = 0;
+        if DeviceIoControl(
+            h,
+            IOCTL_BATTERY_QUERY_TAG,
+            Some(&wait_timeout as *const u32 as *const c_void),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut tag as *mut u32 as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_err()
+            || tag == BATTERY_TAG_INVALID
+        {
+            return None;
+        }
+
+        let bqi = BATTERY_QUERY_INFORMATION {
+            BatteryTag: tag,
+            InformationLevel: BatteryInformation,
+            AtRate: 0,
+        };
+        let mut info = BATTERY_INFORMATION::default();
+        if DeviceIoControl(
+            h,
+            IOCTL_BATTERY_QUERY_INFORMATION,
+            Some(&bqi as *const BATTERY_QUERY_INFORMATION as *const c_void),
+            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+            Some(&mut info as *mut BATTERY_INFORMATION as *mut c_void),
+            std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if (info.Capabilities & BATTERY_SYSTEM_BATTERY) == 0 {
+            return None;
+        }
+
+        let bws = BATTERY_WAIT_STATUS {
+            BatteryTag: tag,
+            ..Default::default()
+        };
+        let mut status = BATTERY_STATUS::default();
+        let status_opt = if DeviceIoControl(
+            h,
+            IOCTL_BATTERY_QUERY_STATUS,
+            Some(&bws as *const BATTERY_WAIT_STATUS as *const c_void),
+            std::mem::size_of::<BATTERY_WAIT_STATUS>() as u32,
+            Some(&mut status as *mut BATTERY_STATUS as *mut c_void),
+            std::mem::size_of::<BATTERY_STATUS>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+        {
+            Some(status)
+        } else {
+            None
+        };
+
+        let temp_qi = BATTERY_QUERY_INFORMATION {
+            BatteryTag: tag,
+            InformationLevel: BatteryTemperature,
+            AtRate: 0,
+        };
+        let mut raw_temp: u32 = 0;
+        let temp_c = if DeviceIoControl(
+            h,
+            IOCTL_BATTERY_QUERY_INFORMATION,
+            Some(&temp_qi as *const BATTERY_QUERY_INFORMATION as *const c_void),
+            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+            Some(&mut raw_temp as *mut u32 as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+        {
+            parse_temperature_dk(raw_temp)
+        } else {
+            None
+        };
+
+        let mfg_qi = BATTERY_QUERY_INFORMATION {
+            BatteryTag: tag,
+            InformationLevel: BatteryManufactureDate,
+            AtRate: 0,
+        };
+        let mut raw_mfg = BATTERY_MANUFACTURE_DATE::default();
+        let mfg_date = if DeviceIoControl(
+            h,
+            IOCTL_BATTERY_QUERY_INFORMATION,
+            Some(&mfg_qi as *const BATTERY_QUERY_INFORMATION as *const c_void),
+            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+            Some(&mut raw_mfg as *mut BATTERY_MANUFACTURE_DATE as *mut c_void),
+            std::mem::size_of::<BATTERY_MANUFACTURE_DATE>() as u32,
+            Some(&mut bytes),
+            None,
+        )
+        .is_ok()
+        {
+            parse_manufacture_date(raw_mfg)
+        } else {
+            None
+        };
+
+        Some((info, status_opt, temp_c, mfg_date))
+    }
+}
+
+pub fn read_battery_details() -> BatteryDetails {
+    let mut details = BatteryDetails::default();
+    let hdev = unsafe {
+        match SetupDiGetClassDevsW(
+            Some(&GUID_DEVICE_BATTERY),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        ) {
+            Ok(h) => h,
+            Err(_) => return details,
+        }
+    };
+
+    let mut design_sum: u64 = 0;
+    let mut full_sum: u64 = 0;
+    let mut current_sum: u64 = 0;
+    let mut has_design = false;
+    let mut has_full = false;
+    let mut has_current = false;
+    let mut rate_sum: i64 = 0;
+    let mut has_rate = false;
+    let mut max_cycles: Option<u32> = None;
+
+    for idx in 0..16u32 {
+        let mut did = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        let enum_ok = unsafe {
+            SetupDiEnumDeviceInterfaces(hdev, None, &GUID_DEVICE_BATTERY, idx, &mut did).is_ok()
+        };
+        if !enum_ok {
+            break;
+        }
+
+        let mut req_size: u32 = 0;
+        unsafe {
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &did,
+                None,
+                0,
+                Some(&mut req_size),
+                None,
+            );
+        }
+        let min_size = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        if req_size < min_size {
+            continue;
+        }
+
+        let word_len = (req_size as usize + 3) / 4;
+        let mut buf = vec![0u32; word_len];
+        let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        unsafe {
+            (*detail_ptr).cbSize = min_size;
+            if SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &did,
+                Some(detail_ptr),
+                req_size,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+        }
+
+        let path_ptr = unsafe { std::ptr::addr_of!((*detail_ptr).DevicePath) as *const u16 };
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(path_ptr),
+                0x8000_0000 | 0x4000_0000,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .or_else(|_| {
+                CreateFileW(
+                    PCWSTR(path_ptr),
+                    0x8000_0000,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            })
+        };
+        let Ok(handle) = h else {
+            continue;
+        };
+
+        let queried = query_single_battery(handle);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+
+        let Some((info, status_opt, temp_c, mfg_date)) = queried else {
+            continue;
+        };
+
+        details.available = true;
+        if (info.Capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
+            details.capacity_relative = true;
+        }
+        if info.DesignedCapacity != 0 && info.DesignedCapacity != BATTERY_UNKNOWN_CAPACITY {
+            design_sum += info.DesignedCapacity as u64;
+            has_design = true;
+        }
+        if info.FullChargedCapacity != 0 && info.FullChargedCapacity != BATTERY_UNKNOWN_CAPACITY {
+            full_sum += info.FullChargedCapacity as u64;
+            has_full = true;
+        }
+        if info.CycleCount > 0 {
+            max_cycles = Some(max_cycles.map_or(info.CycleCount, |m| m.max(info.CycleCount)));
+        }
+        if details.temperature_c.is_none() {
+            details.temperature_c = temp_c;
+        }
+        if details.manufacture_date.is_none() {
+            details.manufacture_date = mfg_date;
+        }
+
+        if let Some(st) = status_opt {
+            if st.Capacity != BATTERY_UNKNOWN_CAPACITY {
+                current_sum += st.Capacity as u64;
+                has_current = true;
+            }
+            if st.Voltage != 0 && st.Voltage != BATTERY_UNKNOWN_VOLTAGE && details.voltage_mv.is_none() {
+                details.voltage_mv = Some(st.Voltage);
+            }
+            if let Some(r) = normalize_rate_mw(st.Rate, st.PowerState) {
+                rate_sum += r as i64;
+                has_rate = true;
+            }
+            details.power_online |= (st.PowerState & BATTERY_POWER_ON_LINE) != 0;
+            details.charging |= (st.PowerState & BATTERY_CHARGING) != 0;
+            details.discharging |= (st.PowerState & BATTERY_DISCHARGING) != 0;
+            details.critical |= (st.PowerState & BATTERY_CRITICAL) != 0;
+        }
+    }
+
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    if details.available {
+        details.design_capacity_mwh = has_design.then(|| design_sum.min(u32::MAX as u64) as u32);
+        details.full_charge_capacity_mwh = has_full.then(|| full_sum.min(u32::MAX as u64) as u32);
+        details.current_capacity_mwh = has_current.then(|| current_sum.min(u32::MAX as u64) as u32);
+        details.cycle_count = max_cycles;
+        details.rate_mw = has_rate.then(|| rate_sum.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        details.health_pct =
+            compute_health_pct(details.full_charge_capacity_mwh, details.design_capacity_mwh);
+        details.charge_pct_precise =
+            compute_charge_pct(details.current_capacity_mwh, details.full_charge_capacity_mwh);
+    }
+
+    details
+}
+
+fn refresh_battery_details() {
+    let det = read_battery_details();
+    if let Ok(mut s) = snap_arc().lock() {
+        s.battery_details = det;
+    }
+}
+
 // ============================================================================
 // MTA Worker Thread
 // ============================================================================
@@ -615,6 +1023,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
         match cmd {
             Cmd::Shutdown => break,
             Cmd::RefreshAll => {
+                refresh_battery_details();
                 refresh_radios();
                 refresh_wifi(false, &tx);
                 refresh_bluetooth();
@@ -630,6 +1039,10 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
             Cmd::RefreshBt => {
                 refresh_radios();
                 refresh_bluetooth();
+                notify_core(core_raw);
+            }
+            Cmd::RefreshBattery => {
+                refresh_battery_details();
                 notify_core(core_raw);
             }
             Cmd::SetBrightness(mut pct) => {
@@ -2051,5 +2464,75 @@ mod tests {
             extract_wide_z(&[b'a' as u16, b'b' as u16]),
             Some(vec![b'a' as u16, b'b' as u16, 0])
         );
+    }
+
+    #[test]
+    fn battery_temperature_parses_tenths_kelvin() {
+        assert_eq!(parse_temperature_dk(0), None);
+        assert_eq!(parse_temperature_dk(2431), None);
+        assert_eq!(parse_temperature_dk(3833), None);
+        let c = parse_temperature_dk(2959).expect("22.75 C");
+        assert!((c - 22.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn battery_manufacture_date_validates_bounds() {
+        assert_eq!(
+            parse_manufacture_date(BATTERY_MANUFACTURE_DATE {
+                Day: 0,
+                Month: 9,
+                Year: 2021,
+            }),
+            None
+        );
+        assert_eq!(
+            parse_manufacture_date(BATTERY_MANUFACTURE_DATE {
+                Day: 20,
+                Month: 9,
+                Year: 2021,
+            }),
+            Some((2021, 9, 20))
+        );
+    }
+
+    #[test]
+    fn battery_rate_normalizes_unknown_and_acpi_sign_quirk() {
+        assert_eq!(normalize_rate_mw(BATTERY_UNKNOWN_RATE as i32, 0), None);
+        assert_eq!(normalize_rate_mw(600_000, BATTERY_CHARGING), None);
+        assert_eq!(normalize_rate_mw(14_500, BATTERY_CHARGING), Some(14_500));
+        assert_eq!(normalize_rate_mw(-14_500, BATTERY_CHARGING), Some(14_500));
+        assert_eq!(normalize_rate_mw(12_300, BATTERY_DISCHARGING), Some(-12_300));
+        assert_eq!(normalize_rate_mw(-12_300, BATTERY_DISCHARGING), Some(-12_300));
+        assert_eq!(normalize_rate_mw(0, 0), Some(0));
+    }
+
+    #[test]
+    fn battery_health_and_charge_percentages_compute_cleanly() {
+        assert!((compute_health_pct(Some(5111), Some(6075)).unwrap() - 84.13169).abs() < 0.05);
+        assert_eq!(compute_health_pct(Some(0), Some(6075)), None);
+        assert_eq!(compute_health_pct(Some(10_000), Some(5_000)), None);
+        assert!((compute_charge_pct(Some(3596), Some(5111)).unwrap() - 70.358).abs() < 0.05);
+        assert_eq!(compute_charge_pct(Some(6000), Some(5000)), None);
+        assert_eq!(compute_charge_pct(Some(5150), Some(5000)), Some(100.0));
+    }
+
+    #[test]
+    fn battery_status_label_thresholds() {
+        let mut d = BatteryDetails::default();
+        assert_eq!(d.status_label(), "Good");
+        d.health_pct = Some(84.1);
+        assert_eq!(d.status_label(), "Good");
+        d.health_pct = Some(72.0);
+        assert_eq!(d.status_label(), "Fair");
+        d.health_pct = Some(55.0);
+        assert_eq!(d.status_label(), "Poor");
+        d.critical = true;
+        assert_eq!(d.status_label(), "Critical");
+    }
+
+    #[test]
+    fn read_battery_details_does_not_panic() {
+        let d = read_battery_details();
+        println!("Live battery details: {d:?}");
     }
 }

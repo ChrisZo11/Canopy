@@ -42,7 +42,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/ChrisZ
 
 ### Option 2 — Standalone Portable (`canopy.exe`)
 1. Download **`canopy.exe`** (~1.3 MB, zero runtime dependencies).
-2. Place it anywhere and double-click to launch. No installation required.
+2. Place it anywhere and double-click to open the **Canopy Launcher**, where you can start/stop the shell, enable **Run on Windows Startup**, and customize settings live. Run `canopy.exe --shell` to launch the desktop shell directly.
 
 > **Requirements:** Windows 11 (64-bit).
 > Because releases are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* on first launch — click **More info** → **Run anyway**.
@@ -61,6 +61,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/ChrisZ
 
 ## ✨ Features
 
+- **Built-in Canopy Launcher & Customizer** — Double-clicking `canopy.exe` opens a native Win32 + `tiny-skia` settings & launcher window where you can start/stop/restart the shell, toggle **Run on Windows Startup**, customize Dock size/magnification/pins, Menu Bar layout/clock format/indicators, and Spotlight/Windows-key shortcuts with instant live reload.
 - **Glass Dock** — Translucent clear-glass dock with smooth 60–144 Hz cosine magnification (`DwmFlush`), pinned apps and running app grouping (by AUMID / exe), running indicator dots, hover tooltips, drag-to-reorder, drag-out-to-unpin, click-to-focus/minimize, and right-click context menus.
 - **Menu Bar & App Menus** — Translucent top bar with Canopy system menu (*About This PC*, *System Settings*, *App Store*, *Recent Items*, *Force Quit…*, *Sleep / Restart / Shut Down / Lock Screen / Log Out*, config reload/quit), active foreground app name with *File / Edit / View / Window / Help* shortcut menus, and formatted clock.
 - **Control Center & Interactive Flyouts** — Built-in Control Center (Wi-Fi & Bluetooth toggles, Dark Mode toggle, Windows Power Mode switcher, Display Brightness & Master Volume sliders, Now Playing media controls) plus dedicated flyouts for Wi-Fi networks, Bluetooth devices, Volume, Battery, Month Calendar, and a Windows System Tray proxy (`^`).
@@ -117,10 +118,14 @@ If you already run another top bar (such as `yasb`), set `"menuBar": { "enabled"
 ## 🛠️ CLI & Optional Tweaks
 
 ```powershell
-# Normal run
+# Open Canopy Launcher & Settings
 canopy.exe
 
+# Start the Canopy desktop shell directly (also used by Run on Startup)
+canopy.exe --shell
+
 # Preview individual overlays without hiding the taskbar permanently
+canopy.exe --demo launcher
 canopy.exe --demo about
 canopy.exe --demo spotlight
 canopy.exe --demo switcher

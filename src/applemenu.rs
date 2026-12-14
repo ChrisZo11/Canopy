@@ -33,6 +33,7 @@ const CMD_LOGOUT: usize = 3009;
 const CMD_EDIT_CONFIG: usize = 3010;
 const CMD_RELOAD_CONFIG: usize = 3011;
 const CMD_QUIT_CANOPY: usize = 3012;
+const CMD_OPEN_LAUNCHER: usize = 3013;
 const CMD_RECENT_BASE: usize = 3100;
 
 pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
@@ -83,7 +84,9 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         if let Ok(sub_ms) = CreatePopupMenu() {
-            let _ = AppendMenuW(sub_ms, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config"));
+            let _ = AppendMenuW(sub_ms, MF_STRING, CMD_OPEN_LAUNCHER, w!("Canopy Settings & Launcher…"));
+            let _ = AppendMenuW(sub_ms, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(sub_ms, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config (JSON)"));
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_QUIT_CANOPY, w!("Quit Canopy"));
             let _ = AppendMenuW(hmenu, MF_POPUP, sub_ms.0 as usize, w!("Canopy"));
@@ -145,6 +148,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
                     let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER);
                 }
             }
+            CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
             CMD_EDIT_CONFIG => tray::open_config_in_editor(),
             CMD_RELOAD_CONFIG => {
                 let _ = PostMessageW(core_hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));

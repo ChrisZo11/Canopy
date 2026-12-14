@@ -2,7 +2,11 @@
 
 All notable changes to Canopy will be documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Native Canopy Launcher & Run on Windows Startup (`src/launcher_ui.rs`, `src/startup.rs`, `src/gfx/layered.rs`, `src/main.rs`):** Built-in Win32 + `tiny-skia` settings & launcher window with native Windows 11 DWM rounded framing, 4×-SSAA icons, live shell Start/Stop/Restart controls, `HKCU\...\Run` Run-on-Startup toggle (`canopy.exe --shell`), Dock icon size/magnification preview and pinned-app manager with real app icons, Menu Bar layout/clock/indicator controls, Spotlight/Windows-key shortcut configuration, and taskbar recovery tools.
+- **Battery Telemetry & Flyout (`src/sysctrl.rs`, `src/flyout.rs`):** Added detailed ACPI/IOCTL battery health, capacity, voltage, charge/discharge rate, temperature, and manufacture date reporting in the Battery flyout with unit tests.
 
 ### Changed
 - **Rebranded from MacShell to Canopy:** Renamed binary (`canopy.exe`), Windows installer (`Canopy-Setup.exe`), app data directory (`%APPDATA%\Canopy` with automatic migration of legacy `%APPDATA%\MacShell\config.json`), window classes/menus, tweaks manifest/profile markers, and repository presentation (`assets/canopy-logo.svg` and redesigned `README.md`).

@@ -54,7 +54,7 @@ try {
     if ($DemoArg) {
         $proc = Start-Process -FilePath $exe -ArgumentList "--demo", $DemoArg -PassThru
     } else {
-        $proc = Start-Process -FilePath $exe -PassThru
+        $proc = Start-Process -FilePath $exe -ArgumentList "--shell" -PassThru
     }
     Start-Sleep -Seconds 4
 

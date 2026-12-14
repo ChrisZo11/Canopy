@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CMD_EDIT_CONFIG: usize = 1001;
 const CMD_RELOAD_CONFIG: usize = 1002;
 const CMD_QUIT: usize = 1003;
+const CMD_OPEN_LAUNCHER: usize = 1004;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -73,7 +74,8 @@ impl TrayIcon {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config"));
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_LAUNCHER, w!("Open Canopy Launcher…"));
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config (JSON)"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit Canopy"));
 
@@ -92,6 +94,7 @@ impl TrayIcon {
             let _ = DestroyMenu(hmenu);
 
             match cmd.0 as usize {
+                CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
                 CMD_EDIT_CONFIG => open_config_in_editor(),
                 CMD_RELOAD_CONFIG => {
                     let _ = PostMessageW(self.hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));

@@ -37,7 +37,7 @@ jobs:
           if ($refName -match '^v(.+)$') {
             $ver = $Matches[1]
           } else {
-            $ver = "0.1.2"
+            $ver = "0.2.0"
           }
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -83,7 +83,7 @@ jobs:
             Choose whichever format you prefer:
 
             - **`Canopy-Setup.exe`** — 1-click Windows installer (per-user install, Start Menu shortcuts, optional launch at Windows startup, clean uninstaller).
-            - **`canopy.exe`** — Standalone portable executable (~1.3 MB, zero runtime dependencies — download and double-click).
+            - **`canopy.exe`** — Standalone portable executable (~1.7 MB, zero runtime dependencies — double-click to open the Canopy Launcher, or run `canopy.exe --shell` to start the shell directly).
 
             > **Requirements:** Windows 11 (64-bit). Because releases are not yet Authenticode-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** → **Run anyway**.
 

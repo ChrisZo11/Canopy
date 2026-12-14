@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.2.0"
 #endif
 
 [Setup]
@@ -41,15 +41,16 @@ Source: "..\tweaks\*"; DestDir: "{app}\tweaks"; Flags: ignoreversion recursesubd
 
 [Icons]
 Name: "{group}\Canopy"; Filename: "{app}\canopy.exe"
+Name: "{group}\Start Canopy Shell"; Filename: "{app}\canopy.exe"; Parameters: "--shell"
 Name: "{group}\Restore Windows Taskbar"; Filename: "{app}\canopy.exe"; Parameters: "--restore"
 Name: "{group}\Uninstall Canopy"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Canopy"; Filename: "{app}\canopy.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Canopy"; ValueData: """{app}\canopy.exe"""; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Canopy"; ValueData: """{app}\canopy.exe"" --shell"; Tasks: startup; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\canopy.exe"; Description: "Launch Canopy"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\canopy.exe"; Description: "Open Canopy Launcher"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM canopy.exe"; Flags: runhidden; RunOnceId: "StopCanopy"

@@ -206,8 +206,12 @@ fn open_kind(
     demo_no_activate: bool,
 ) {
     match kind {
-        FlyoutKind::ControlCenter | FlyoutKind::Volume | FlyoutKind::Battery => {
+        FlyoutKind::ControlCenter | FlyoutKind::Volume => {
             sysctrl::request_refresh_all();
+        }
+        FlyoutKind::Battery => {
+            sysctrl::request_battery_refresh();
+            sysctrl::request_bt_refresh();
         }
         FlyoutKind::Wifi => sysctrl::request_wifi_refresh(true),
         FlyoutKind::Bluetooth => sysctrl::request_bt_refresh(),
@@ -383,7 +387,7 @@ impl FlyoutState {
             FlyoutKind::Wifi | FlyoutKind::Bluetooth | FlyoutKind::Volume | FlyoutKind::Calendar => {
                 296.0
             }
-            FlyoutKind::Battery => 292.0,
+            FlyoutKind::Battery => 308.0,
         };
         let height_dip = match kind {
             FlyoutKind::ControlCenter => 360.0,
@@ -420,14 +424,7 @@ impl FlyoutState {
                 }
             }
             FlyoutKind::Volume => 228.0,
-            FlyoutKind::Battery => {
-                let bt_conn = snap.bt_devices.iter().filter(|d| d.connected).count().min(5);
-                if bt_conn > 0 {
-                    192.0 + 18.0 + (bt_conn as f32) * 30.0
-                } else {
-                    192.0
-                }
-            }
+            FlyoutKind::Battery => compute_battery_layout(&snap).total_height_dip,
             FlyoutKind::Calendar => 324.0,
         };
 
@@ -1626,6 +1623,8 @@ impl FlyoutState {
         let pad = 12.0 * s;
         let iw = wf - pad * 2.0;
         let mut y = pad;
+        let layout = compute_battery_layout(snap);
+        let det = &snap.battery_details;
 
         draw_text(pm, "Battery", pad, y + 2.0 * s, 14.0 * s, FontKind::Bold, self.palette.text);
         if snap.battery_present {
@@ -1650,7 +1649,15 @@ impl FlyoutState {
                 self.palette.text,
             );
             let sub = if snap.battery_charging {
-                "Power Source: AC · Charging".to_string()
+                if det.available && det.power_online && !det.charging {
+                    if snap.battery_pct >= 99 {
+                        "Power Source: AC · Charged".to_string()
+                    } else {
+                        "Power Source: AC · Not Charging".to_string()
+                    }
+                } else {
+                    "Power Source: AC · Charging".to_string()
+                }
             } else if let Some(secs) = snap.battery_remaining_secs {
                 let mins = secs / 60;
                 format!("On Battery · {}h {:02}m remaining", mins / 60, mins % 60)
@@ -1679,6 +1686,72 @@ impl FlyoutState {
         }
 
         y += 52.0 * s;
+
+        if layout.has_details {
+            let card_h = layout.capacity_card_h * s;
+            self.draw_subcard(pm, pad, y, iw, card_h);
+            let inner_pad = 10.0 * s;
+            let lx = pad + inner_pad;
+            let rx = wf - pad - inner_pad;
+            let bw = iw - inner_pad * 2.0;
+            let mut cy = y + 8.0 * s;
+
+            let cur_str = det
+                .current_capacity_mwh
+                .map(|v| format_capacity(v, det.capacity_relative))
+                .unwrap_or_else(|| "—".to_string());
+            self.draw_kv_row(pm, lx, rx, cy, "Current Charge", &cur_str, TelemetryTone::Default);
+            cy += 18.0 * s;
+
+            let full_str = det
+                .full_charge_capacity_mwh
+                .map(|v| format_capacity(v, det.capacity_relative))
+                .unwrap_or_else(|| "—".to_string());
+            self.draw_kv_row(pm, lx, rx, cy, "Full Charge Capacity", &full_str, TelemetryTone::Default);
+            cy += 19.0 * s;
+
+            let charge_pct = det.charge_pct_precise.unwrap_or(snap.battery_pct as f32);
+            let charge_fill = if charge_pct > 20.0 {
+                Color::from_rgba8(38, 166, 74, 255)
+            } else if charge_pct > 10.0 {
+                Color::from_rgba8(228, 138, 0, 255)
+            } else {
+                Color::from_rgba8(220, 52, 44, 255)
+            };
+            self.draw_battery_bar(pm, lx, cy, bw, 17.0 * s, charge_pct, charge_fill);
+            cy += 17.0 * s;
+
+            if layout.has_design_bar {
+                cy += 10.0 * s;
+                let design_val = det.design_capacity_mwh.unwrap_or(0);
+                let design_str = format_capacity(design_val, det.capacity_relative);
+                self.draw_kv_row(pm, lx, rx, cy, "Design Capacity", &design_str, TelemetryTone::Default);
+                cy += 19.0 * s;
+
+                let health_pct = det.health_pct.unwrap_or(100.0);
+                let health_fill = if health_pct >= 80.0 {
+                    Color::from_rgba8(38, 166, 74, 255)
+                } else if health_pct >= 60.0 {
+                    Color::from_rgba8(228, 138, 0, 255)
+                } else {
+                    Color::from_rgba8(220, 52, 44, 255)
+                };
+                self.draw_battery_bar(pm, lx, cy, bw, 17.0 * s, health_pct, health_fill);
+            }
+
+            y += card_h + 8.0 * s;
+
+            if !layout.telemetry_rows.is_empty() {
+                let tcard_h = layout.telemetry_card_h * s;
+                self.draw_subcard(pm, pad, y, iw, tcard_h);
+                let mut ty = y + 8.0 * s;
+                for (label, value, tone) in &layout.telemetry_rows {
+                    self.draw_kv_row(pm, lx, rx, ty, label, value, *tone);
+                    ty += 20.0 * s;
+                }
+                y += tcard_h + 8.0 * s;
+            }
+        }
 
         let connected_bt: Vec<_> = snap
             .bt_devices
@@ -1775,7 +1848,7 @@ impl FlyoutState {
                 fill_path(pm, &line, self.palette.border);
             }
             y += 8.0 * s;
-        } else {
+        } else if !layout.has_details {
             y += 4.0 * s;
         }
 
@@ -1834,6 +1907,72 @@ impl FlyoutState {
         }
 
         self.draw_footer_link(pm, wf, hf, "Battery Settings…", "ms-settings:batterysaver");
+    }
+
+    fn draw_kv_row(
+        &self,
+        pm: &mut Pixmap,
+        lx: f32,
+        rx: f32,
+        y: f32,
+        label: &str,
+        value: &str,
+        tone: TelemetryTone,
+    ) {
+        let s = self.scale;
+        let font = 11.5 * s;
+        draw_text(pm, label, lx, y, font, FontKind::Regular, self.palette.text_dim);
+        let val_color = match tone {
+            TelemetryTone::Default => self.palette.text,
+            TelemetryTone::Dim => self.palette.text_dim,
+            TelemetryTone::Good => Color::from_rgba8(34, 152, 66, 255),
+            TelemetryTone::Warn => Color::from_rgba8(210, 126, 0, 255),
+            TelemetryTone::Bad => Color::from_rgba8(218, 52, 44, 255),
+        };
+        let (vw, _) = measure(value, font, FontKind::Bold);
+        draw_text(pm, value, rx - vw, y, font, FontKind::Bold, val_color);
+    }
+
+    fn draw_battery_bar(
+        &self,
+        pm: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pct: f32,
+        fill_color: Color,
+    ) {
+        let s = self.scale;
+        let r = 5.0 * s;
+        let track_color = if self.palette.is_dark {
+            Color::from_rgba8(68, 68, 76, 255)
+        } else {
+            Color::from_rgba8(134, 138, 148, 255)
+        };
+        if let Some(track) = rounded_rect(x, y, w, h, r) {
+            fill_path(pm, &track, track_color);
+        }
+        let frac = (pct / 100.0).clamp(0.0, 1.0);
+        let fill_w = w * frac;
+        if fill_w >= 1.5 * s {
+            let r_fill = (fill_w * 0.5).min(r);
+            if let Some(fill) = rounded_rect(x, y, fill_w, h, r_fill) {
+                fill_path(pm, &fill, fill_color);
+            }
+        }
+        let pct_text = format!("{pct:.1}%");
+        let font = 10.5 * s;
+        let (tw, th) = measure(&pct_text, font, FontKind::Bold);
+        draw_text(
+            pm,
+            &pct_text,
+            x + (w - tw) * 0.5,
+            y + (h - th) * 0.5,
+            font,
+            FontKind::Bold,
+            Color::from_rgba8(255, 255, 255, 255),
+        );
     }
 
     fn render_calendar(&mut self, pm: &mut Pixmap, wf: f32, hf: f32) {
@@ -2927,6 +3066,7 @@ unsafe extern "system" fn flyout_wndproc(
                 match kind {
                     Some(FlyoutKind::ControlCenter) => sysctrl::request_refresh_all(),
                     Some(FlyoutKind::Wifi) => sysctrl::request_wifi_refresh(false),
+                    Some(FlyoutKind::Battery) => sysctrl::request_battery_refresh(),
                     Some(FlyoutKind::AppTray) => {
                         if systray::prune_dead() {
                             on_systray_updated();
@@ -3155,6 +3295,178 @@ unsafe extern "system" fn flyout_wndproc(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelemetryTone {
+    Default,
+    Dim,
+    Good,
+    Warn,
+    Bad,
+}
+
+struct BatteryLayout {
+    has_details: bool,
+    has_design_bar: bool,
+    capacity_card_h: f32,
+    telemetry_rows: Vec<(&'static str, String, TelemetryTone)>,
+    telemetry_card_h: f32,
+    total_height_dip: f32,
+}
+
+fn format_grouped_u32(val: u32) -> String {
+    let digits = val.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_capacity(val: u32, relative: bool) -> String {
+    let grouped = format_grouped_u32(val);
+    if relative {
+        grouped
+    } else {
+        format!("{grouped} mWh")
+    }
+}
+
+fn format_watts(rate_mw: i32) -> String {
+    let watts = rate_mw.unsigned_abs() as f32 / 1000.0;
+    if watts < 0.05 {
+        "0.0 W".to_string()
+    } else {
+        format!("{watts:.1} W")
+    }
+}
+
+fn battery_telemetry_rows(snap: &SystemSnapshot) -> Vec<(&'static str, String, TelemetryTone)> {
+    let det = &snap.battery_details;
+    if !snap.battery_present || !det.available {
+        return Vec::new();
+    }
+
+    let mut rows = Vec::with_capacity(6);
+    if let Some((y, m, d)) = det.manufacture_date {
+        rows.push((
+            "Manufacture Date",
+            format!("{y:04}-{m:02}-{d:02}"),
+            TelemetryTone::Default,
+        ));
+    }
+
+    let cycle_val = det
+        .cycle_count
+        .map(format_grouped_u32)
+        .unwrap_or_else(|| "N/A".to_string());
+    let cycle_tone = if det.cycle_count.is_some() {
+        TelemetryTone::Default
+    } else {
+        TelemetryTone::Dim
+    };
+    rows.push(("Cycle Count", cycle_val, cycle_tone));
+
+    let status_str = det.status_label();
+    let status_tone = match status_str {
+        "Good" => TelemetryTone::Good,
+        "Fair" => TelemetryTone::Warn,
+        _ => TelemetryTone::Bad,
+    };
+    rows.push(("Battery Status", status_str.to_string(), status_tone));
+
+    if let Some(temp_c) = det.temperature_c {
+        rows.push((
+            "Battery Temperature",
+            format!("{temp_c:.1} °C"),
+            TelemetryTone::Default,
+        ));
+    }
+
+    if det.charging || det.rate_mw.map_or(false, |r| r > 0) {
+        let rate_str = det
+            .rate_mw
+            .map(format_watts)
+            .unwrap_or_else(|| "—".to_string());
+        rows.push(("Charging with", rate_str, TelemetryTone::Default));
+    } else if det.discharging || det.rate_mw.map_or(false, |r| r < 0) {
+        let rate_str = det
+            .rate_mw
+            .map(format_watts)
+            .unwrap_or_else(|| "—".to_string());
+        rows.push(("Discharging with", rate_str, TelemetryTone::Default));
+    } else {
+        let rate_str = det
+            .rate_mw
+            .map(format_watts)
+            .unwrap_or_else(|| "0.0 W".to_string());
+        rows.push(("Power Rate", rate_str, TelemetryTone::Dim));
+    }
+
+    let adapter_online = det.power_online || snap.battery_charging;
+    rows.push((
+        "Power Adapter",
+        if adapter_online {
+            "Connected".to_string()
+        } else {
+            "Not connected".to_string()
+        },
+        if adapter_online {
+            TelemetryTone::Good
+        } else {
+            TelemetryTone::Dim
+        },
+    ));
+
+    rows
+}
+
+fn compute_battery_layout(snap: &SystemSnapshot) -> BatteryLayout {
+    let det = &snap.battery_details;
+    let has_details = snap.battery_present && det.available;
+    let has_design_bar = has_details && det.design_capacity_mwh.is_some() && det.health_pct.is_some();
+    let capacity_card_h = if !has_details {
+        0.0
+    } else if has_design_bar {
+        116.0
+    } else {
+        70.0
+    };
+    let telemetry_rows = battery_telemetry_rows(snap);
+    let telemetry_card_h = if telemetry_rows.is_empty() {
+        0.0
+    } else {
+        14.0 + telemetry_rows.len() as f32 * 20.0
+    };
+
+    let bt_count = snap.bt_devices.iter().filter(|d| d.connected).count().min(5);
+    let mut total = 12.0 + 52.0;
+    if has_details {
+        total += capacity_card_h + 8.0;
+        if !telemetry_rows.is_empty() {
+            total += telemetry_card_h + 8.0;
+        }
+    }
+    if bt_count > 0 {
+        total += 22.0 + (bt_count as f32) * 30.0;
+    } else if !has_details {
+        total += 4.0;
+    }
+    total += 20.0 + 34.0 + 14.0 + 34.0;
+
+    BatteryLayout {
+        has_details,
+        has_design_bar,
+        capacity_card_h,
+        telemetry_rows,
+        telemetry_card_h,
+        total_height_dip: total,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3225,5 +3537,78 @@ mod tests {
         assert_eq!(&adapted.data()[0..4], &[30, 200, 60, 255]);
         // White body remapped to dark charcoal
         assert_eq!(adapted.data()[4 * 4], 36);
+    }
+
+    #[test]
+    fn battery_formatting_helpers() {
+        assert_eq!(format_capacity(51110, false), "51,110 mWh");
+        assert_eq!(format_capacity(85, true), "85");
+        assert_eq!(format_watts(0), "0.0 W");
+        assert_eq!(format_watts(40), "0.0 W");
+        assert_eq!(format_watts(-14_250), "14.2 W");
+        assert_eq!(format_watts(45_600), "45.6 W");
+    }
+
+    #[test]
+    fn battery_telemetry_rows_empty_without_battery_or_details() {
+        let mut snap = SystemSnapshot::default();
+        assert!(battery_telemetry_rows(&snap).is_empty());
+        snap.battery_present = true;
+        assert!(battery_telemetry_rows(&snap).is_empty());
+    }
+
+    #[test]
+    fn battery_telemetry_rows_populates_all_fields() {
+        let mut snap = SystemSnapshot::default();
+        snap.battery_present = true;
+        snap.battery_details = sysctrl::BatteryDetails {
+            available: true,
+            current_capacity_mwh: Some(35_960),
+            full_charge_capacity_mwh: Some(51_110),
+            design_capacity_mwh: Some(60_750),
+            health_pct: Some(84.13),
+            charge_pct_precise: Some(70.36),
+            cycle_count: Some(133),
+            manufacture_date: Some((2021, 9, 20)),
+            temperature_c: Some(22.7),
+            rate_mw: Some(-12_500),
+            discharging: true,
+            ..Default::default()
+        };
+        let rows = battery_telemetry_rows(&snap);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0], ("Manufacture Date", "2021-09-20".to_string(), TelemetryTone::Default));
+        assert_eq!(rows[1], ("Cycle Count", "133".to_string(), TelemetryTone::Default));
+        assert_eq!(rows[2], ("Battery Status", "Good".to_string(), TelemetryTone::Good));
+        assert_eq!(rows[3], ("Battery Temperature", "22.7 °C".to_string(), TelemetryTone::Default));
+        assert_eq!(rows[4], ("Discharging with", "12.5 W".to_string(), TelemetryTone::Default));
+        assert_eq!(rows[5], ("Power Adapter", "Not connected".to_string(), TelemetryTone::Dim));
+    }
+
+    #[test]
+    fn battery_layout_heights_scale_consistently() {
+        let base = SystemSnapshot::default();
+        let l_base = compute_battery_layout(&base);
+        assert!(!l_base.has_details);
+        assert_eq!(l_base.total_height_dip, 170.0);
+
+        let mut with_det = base.clone();
+        with_det.battery_present = true;
+        with_det.battery_details = sysctrl::BatteryDetails {
+            available: true,
+            current_capacity_mwh: Some(40_000),
+            full_charge_capacity_mwh: Some(50_000),
+            design_capacity_mwh: Some(60_000),
+            health_pct: Some(83.3),
+            charge_pct_precise: Some(80.0),
+            ..Default::default()
+        };
+        let l_det = compute_battery_layout(&with_det);
+        assert!(l_det.has_details);
+        assert!(l_det.has_design_bar);
+        assert_eq!(l_det.capacity_card_h, 116.0);
+        // 4 rows: Cycle Count, Battery Status, Power Rate, Power Adapter
+        assert_eq!(l_det.telemetry_rows.len(), 4);
+        assert!(l_det.total_height_dip > l_base.total_height_dip);
     }
 }

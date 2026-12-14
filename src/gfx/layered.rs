@@ -11,8 +11,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
     UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, ULW_ALPHA, WNDCLASSEXW,
-    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    WNDPROC, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub struct LayeredWindow {
@@ -46,6 +46,15 @@ impl LayeredWindow {
             | WS_EX_NOACTIVATE
             | WS_EX_TRANSPARENT;
         Self::create_with_style(class_name, title, ex_style, Some(overlay_wndproc))
+    }
+
+    pub fn create_app_window(
+        class_name: PCWSTR,
+        title: PCWSTR,
+        wndproc: WNDPROC,
+    ) -> Result<Self, String> {
+        let ex_style = WS_EX_LAYERED | WS_EX_APPWINDOW;
+        Self::create_with_style(class_name, title, ex_style, wndproc)
     }
 
     fn create_with_style(

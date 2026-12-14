@@ -14,11 +14,13 @@ mod frameclock;
 mod gfx;
 mod hooks;
 mod launcher;
+mod launcher_ui;
 mod logger;
 mod menubar;
 mod msg;
 mod runtime;
 mod spotlight;
+mod startup;
 mod switcher;
 mod sysctrl;
 mod systray;
@@ -92,7 +94,7 @@ thread_local! {
     static CORE: RefCell<Option<CoreState>> = const { RefCell::new(None) };
 }
 
-fn init_logging() {
+pub(crate) fn init_logging() {
     let dir = config::app_data_dir();
     let _ = fs::create_dir_all(&dir);
     let log_path = dir.join("canopy.log");
@@ -110,36 +112,52 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     runtime::init_path();
 
-    if args.get(1).map(|s| s.as_str()) == Some("--restore") {
-        init_logging();
-        let restored = taskbar::restore_from_runtime_file();
-        log::info!("Manual --restore completed (restored={restored})");
-        return;
-    }
-
-    if args.get(1).map(|s| s.as_str()) == Some("--watchdog") {
-        if let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) {
+    match args.get(1).map(|s| s.as_str()) {
+        Some("--restore") => {
             init_logging();
-            watchdog::run_watchdog(pid);
+            let restored = taskbar::restore_from_runtime_file();
+            log::info!("Manual --restore completed (restored={restored})");
         }
-        return;
+        Some("--watchdog") => {
+            if let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) {
+                init_logging();
+                watchdog::run_watchdog(pid);
+            }
+        }
+        Some("--shell") => {
+            run_shell(DemoMode::None);
+        }
+        Some("--demo") => {
+            if args.get(2).map(|s| s.as_str()) == Some("launcher") {
+                launcher_ui::run();
+                return;
+            }
+            let demo = match args.get(2).map(|s| s.as_str()) {
+                Some("about") => DemoMode::About,
+                Some("spotlight") => DemoMode::Spotlight,
+                Some("switcher") => DemoMode::Switcher,
+                Some("controlcenter") => DemoMode::ControlCenter,
+                Some("wifi") => DemoMode::Wifi,
+                Some("calendar") => DemoMode::Calendar,
+                Some("battery") => DemoMode::Battery,
+                Some("apptray") => DemoMode::AppTray,
+                _ => {
+                    launcher_ui::run();
+                    return;
+                }
+            };
+            run_shell(demo);
+        }
+        None | Some("--launcher") | Some("--settings") => {
+            launcher_ui::run();
+        }
+        _ => {
+            launcher_ui::run();
+        }
     }
+}
 
-    let demo = if args.get(1).map(|s| s.as_str()) == Some("--demo") {
-        match args.get(2).map(|s| s.as_str()) {
-            Some("about") => DemoMode::About,
-            Some("spotlight") => DemoMode::Spotlight,
-            Some("switcher") => DemoMode::Switcher,
-            Some("controlcenter") => DemoMode::ControlCenter,
-            Some("wifi") => DemoMode::Wifi,
-            Some("calendar") => DemoMode::Calendar,
-            Some("battery") => DemoMode::Battery,
-            Some("apptray") => DemoMode::AppTray,
-            _ => DemoMode::None,
-        }
-    } else {
-        DemoMode::None
-    };
+fn run_shell(demo: DemoMode) {
     DEMO_MODE.store(
         match demo {
             DemoMode::None => 0,
@@ -411,7 +429,9 @@ unsafe extern "system" fn core_wndproc(
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 as u32) & 0xFFFF;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_LBUTTONUP {
+                launcher_ui::open_or_focus_launcher();
+            } else if ev == WM_RBUTTONUP {
                 let action = CORE.with(|c| {
                     if let Ok(guard) = c.try_borrow() {
                         if guard.is_some() {

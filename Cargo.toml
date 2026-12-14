@@ -1,11 +1,10 @@
 [package]
 name = "canopy"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Canopy — a lightweight, native clear-glass desktop overlay for Windows 11, written in Rust on Win32"
 license = "MIT"
 repository = "https://github.com/ChrisZo11/Canopy"
-homepage = "https://github.com/ChrisZo11/Canopy"
 readme = "README.md"
 keywords = ["windows", "macos", "dock", "menubar", "shell"]
 categories = ["os::windows-apis"]

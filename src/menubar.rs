@@ -47,6 +47,7 @@ const CTX_SETTINGS: usize = 4005;
 const CTX_EDIT_CONFIG: usize = 4006;
 const CTX_RELOAD_CONFIG: usize = 4007;
 const CTX_QUIT: usize = 4008;
+const CTX_OPEN_LAUNCHER: usize = 4009;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitKind {
@@ -353,6 +354,7 @@ pub fn open_context_menu_from_core() {
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_BLUETOOTH, w!("Bluetooth Settings…"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_SETTINGS, w!("System Settings…"));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, CTX_OPEN_LAUNCHER, w!("Canopy Settings…"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_EDIT_CONFIG, w!("Edit Canopy Config"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_RELOAD_CONFIG, w!("Reload Config"));
         let _ = AppendMenuW(hmenu, MF_STRING, CTX_QUIT, w!("Quit Canopy"));
@@ -375,6 +377,7 @@ pub fn open_context_menu_from_core() {
             CTX_WIFI => crate::launcher::open("ms-settings:network-wifi"),
             CTX_BLUETOOTH => crate::launcher::open("ms-settings:bluetooth"),
             CTX_SETTINGS => crate::launcher::open("ms-settings:"),
+            CTX_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
             CTX_EDIT_CONFIG => tray::open_config_in_editor(),
             CTX_RELOAD_CONFIG => {
                 let _ = PostMessageW(core_hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
