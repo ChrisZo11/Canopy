@@ -1,12 +1,16 @@
 #![windows_subsystem = "windows"]
 
+mod about;
 mod activate;
+mod applemenu;
 mod config;
 mod crash;
 mod dock;
+mod forcequit;
 mod frameclock;
 mod gfx;
 mod logger;
+mod menubar;
 mod msg;
 mod runtime;
 mod taskbar;
@@ -17,8 +21,10 @@ mod watchdog;
 
 use crate::config::Config;
 use crate::msg::{
-    HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW,
-    TIMER_TRACKER_COALESCE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_TRAY,
+    HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_TASKBAR_GUARD,
+    TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME,
+    WM_APP_OPEN_APPLE_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT,
+    WM_APP_SHOW_FORCE_QUIT, WM_APP_TRAY,
 };
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
@@ -43,6 +49,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DemoMode {
+    None,
+    About,
+    Spotlight,
+    Switcher,
+}
+
+static DEMO_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn is_demo_mode() -> bool {
+    DEMO_MODE.load(std::sync::atomic::Ordering::Acquire) != 0
+}
 
 struct CoreState {
     hwnd: HWND,
@@ -86,6 +106,26 @@ fn main() {
         }
         return;
     }
+
+    let demo = if args.get(1).map(|s| s.as_str()) == Some("--demo") {
+        match args.get(2).map(|s| s.as_str()) {
+            Some("about") => DemoMode::About,
+            Some("spotlight") => DemoMode::Spotlight,
+            Some("switcher") => DemoMode::Switcher,
+            _ => DemoMode::None,
+        }
+    } else {
+        DemoMode::None
+    };
+    DEMO_MODE.store(
+        match demo {
+            DemoMode::None => 0,
+            DemoMode::About => 1,
+            DemoMode::Spotlight => 2,
+            DemoMode::Switcher => 3,
+        },
+        Ordering::Release,
+    );
 
     init_logging();
     log::info!("MacShell starting");
@@ -156,11 +196,19 @@ fn main() {
     if let Err(e) = dock::init(&cfg) {
         log::error!("Failed to initialize dock: {e}");
     }
+    if let Err(e) = menubar::init(&cfg, core_hwnd) {
+        log::error!("Failed to initialize menu bar: {e}");
+    }
     if cfg.hide_taskbar {
         taskbar::rehide_only();
         unsafe {
             let _ = SetTimer(core_hwnd, TIMER_TASKBAR_RESHOW, 250, None);
             let _ = SetTimer(core_hwnd, TIMER_TASKBAR_GUARD, 500, None);
+        }
+    }
+    if demo != DemoMode::None {
+        unsafe {
+            let _ = SetTimer(core_hwnd, TIMER_DEMO, 2000, None);
         }
     }
     frameclock::start(core_hwnd);
@@ -175,7 +223,10 @@ fn main() {
 
     // Clean shutdown
     frameclock::stop();
+    menubar::destroy();
     dock::destroy();
+    forcequit::destroy();
+    about::destroy();
     tracker::uninstall_hooks();
     CORE.with(|c| {
         if let Some(mut state) = c.borrow_mut().take() {
@@ -246,6 +297,7 @@ unsafe extern "system" fn core_wndproc(
             taskbar::rehide_only();
         }
         dock::reregister_appbar();
+        menubar::reregister_appbar();
         return LRESULT(0);
     }
 
@@ -273,6 +325,16 @@ unsafe extern "system" fn core_wndproc(
                     let _ = KillTimer(hwnd, TIMER_TRACKER_COALESCE);
                     tracker::rebuild();
                     dock::on_windows_changed();
+                    forcequit::on_windows_changed();
+                }
+                TIMER_DEMO => {
+                    let _ = KillTimer(hwnd, TIMER_DEMO);
+                    if DEMO_MODE.load(Ordering::Acquire) == 1 {
+                        let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
+                        if let Some(cfg) = cfg {
+                            about::show(&cfg, false);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -313,6 +375,25 @@ unsafe extern "system" fn core_wndproc(
             apply_new_config(new_cfg);
             LRESULT(0)
         }
+        WM_APP_FOREGROUND_CHANGED => {
+            menubar::on_foreground_changed();
+            LRESULT(0)
+        }
+        WM_APP_OPEN_APPLE_MENU => {
+            menubar::open_apple_menu_from_core();
+            LRESULT(0)
+        }
+        WM_APP_SHOW_ABOUT => {
+            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
+            if let Some(cfg) = cfg {
+                about::show(&cfg, true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHOW_FORCE_QUIT => {
+            forcequit::show();
+            LRESULT(0)
+        }
         WM_APP_FRAME => {
             frameclock::mark_consumed();
             let keep = dock::on_frame();
@@ -330,6 +411,11 @@ unsafe extern "system" fn core_wndproc(
                 if s == "ImmersiveColorSet" {
                     log::info!("Theme setting changed");
                     dock::on_theme_changed();
+                    menubar::on_theme_changed();
+                    let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
+                    if let Some(cfg) = cfg {
+                        about::on_theme_changed(&cfg);
+                    }
                 }
             }
             LRESULT(0)
@@ -387,6 +473,9 @@ fn apply_new_config(new_cfg: Config) {
             taskbar::emergency_restore();
         }
         dock::apply_config(&cfg);
+        if let Some(h) = core_hwnd {
+            menubar::apply_config(&cfg, h);
+        }
     }
 }
 

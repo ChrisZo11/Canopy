@@ -1,5 +1,6 @@
 param(
-    [string]$ScreenshotPath = ""
+    [string]$ScreenshotPath = "",
+    [string]$DemoArg = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,7 +51,11 @@ $allPass = $true
 $proc = $null
 
 try {
-    $proc = Start-Process -FilePath $exe -PassThru
+    if ($DemoArg) {
+        $proc = Start-Process -FilePath $exe -ArgumentList "--demo", $DemoArg -PassThru
+    } else {
+        $proc = Start-Process -FilePath $exe -PassThru
+    }
     Start-Sleep -Seconds 4
 
     $samples = @()

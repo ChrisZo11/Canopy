@@ -23,6 +23,7 @@ pub const TIMER_CONFIG_POLL: usize = 1;
 pub const TIMER_TASKBAR_RESHOW: usize = 2;
 pub const TIMER_TRACKER_COALESCE: usize = 3;
 pub const TIMER_TASKBAR_GUARD: usize = 4;
+pub const TIMER_DEMO: usize = 5;
 
 pub const HOTKEY_EMERGENCY_QUIT: i32 = 1;
 
