@@ -1,5 +1,6 @@
 use crate::activate;
 use crate::config::Config;
+use crate::gfx::icons;
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{
     add_circular_arc, circle, draw_ssaa_4x, fill_path, rounded_rect, stroke_path,
@@ -622,6 +623,8 @@ impl FlyoutState {
             "Off"
         } else if let Some(ref ssid) = snap.wifi_ssid {
             ssid.as_str()
+        } else if snap.wifi_connecting_ssid.is_some() {
+            "Connecting…"
         } else {
             "Not Connected"
         };
@@ -1252,7 +1255,11 @@ impl FlyoutState {
                 for net in others.iter().skip(self.scroll_offset).take(7) {
                     let row_h = 34.0 * s;
                     draw_signal_bars(pm, pad + 6.0 * s, y + row_h * 0.5, s, net.signal, self.palette.text);
-                    let badge = if net.has_profile {
+                    let is_connecting =
+                        snap.wifi_connecting_ssid.as_deref() == Some(net.ssid.as_str());
+                    let badge = if is_connecting {
+                        "Connecting…"
+                    } else if net.has_profile {
                         "Saved"
                     } else if net.secured {
                         "Secured"
@@ -1278,9 +1285,13 @@ impl FlyoutState {
                         y + 10.0 * s,
                         10.5 * s,
                         FontKind::Regular,
-                        self.palette.text_dim,
+                        if is_connecting {
+                            self.palette.accent
+                        } else {
+                            self.palette.text_dim
+                        },
                     );
-                    let act = if net.has_profile {
+                    let act = if net.has_profile || !net.secured {
                         HitAction::ConnectWifi(net.ssid.clone())
                     } else {
                         HitAction::OpenUri("ms-settings:network-wifi")
@@ -2036,12 +2047,25 @@ impl FlyoutState {
                 self.palette.text_dim,
             );
         } else {
-            let icon_sz = 24.0 * s;
-            let paint = PixmapPaint {
+            let hires_box = (24.0 * s).round().max(1.0) as u32;
+            let native_tray_box = (16.0 * s).round().max(1.0) as u32;
+            let paint_nearest = PixmapPaint {
                 opacity: 1.0,
                 blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Bicubic,
+                quality: FilterQuality::Nearest,
             };
+            let paint_bilinear = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: tiny_skia::BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            };
+            let tile_r = 10.0 * s;
+            let tile_border = if self.palette.is_dark {
+                Color::from_rgba8(255, 255, 255, 16)
+            } else {
+                Color::from_rgba8(0, 0, 0, 14)
+            };
+
             for (idx, item) in visible_icons.iter().enumerate() {
                 let row = idx / COLS;
                 let col = idx % COLS;
@@ -2050,24 +2074,62 @@ impl FlyoutState {
                 let cx1 = cx0 + cell;
                 let cy1 = cy0 + cell;
 
-                let adapted = if !self.palette.is_dark {
-                    adapt_icon_for_light_bg(&item.icon)
-                } else {
-                    None
-                };
+                if let Some(tile) = rounded_rect(cx0, cy0, cell, cell, tile_r) {
+                    fill_path(pm, &tile, self.subcard_bg());
+                    stroke_path(pm, &tile, tile_border, 0.8);
+                }
+
+                let adapted = adapt_icon_for_bg(&item.icon, self.palette.is_dark);
                 let icon_pm = adapted.as_ref().unwrap_or(&item.icon);
-                let iw = icon_pm.width().max(1) as f32;
-                let ih = icon_pm.height().max(1) as f32;
-                let ix = cx0 + (cell - icon_sz) * 0.5;
-                let iy = cy0 + (cell - icon_sz) * 0.5;
-                pm.draw_pixmap(
-                    0,
-                    0,
-                    icon_pm.as_ref(),
-                    &paint,
-                    Transform::from_scale(icon_sz / iw, icon_sz / ih).post_translate(ix, iy),
-                    None,
-                );
+                let src_w = icon_pm.width().max(1);
+                let src_h = icon_pm.height().max(1);
+                let src_max = src_w.max(src_h);
+
+                if src_max >= 32 || src_max > hires_box {
+                    let fit = hires_box as f32 / src_max as f32;
+                    let dst_w = (src_w as f32 * fit).round().max(1.0) as u32;
+                    let dst_h = (src_h as f32 * fit).round().max(1.0) as u32;
+                    let downsampled = icons::downsample_pixmap_area(icon_pm, dst_w, dst_h);
+                    let draw_pm = downsampled.as_ref().unwrap_or(icon_pm);
+                    let dw = draw_pm.width() as f32;
+                    let dh = draw_pm.height() as f32;
+                    let ix = (cx0 + (cell - dw) * 0.5).round();
+                    let iy = (cy0 + (cell - dh) * 0.5).round();
+                    pm.draw_pixmap(
+                        0,
+                        0,
+                        draw_pm.as_ref(),
+                        &paint_nearest,
+                        Transform::from_translate(ix, iy),
+                        None,
+                    );
+                } else if src_max >= native_tray_box {
+                    let ix = (cx0 + (cell - src_w as f32) * 0.5).round();
+                    let iy = (cy0 + (cell - src_h as f32) * 0.5).round();
+                    pm.draw_pixmap(
+                        0,
+                        0,
+                        icon_pm.as_ref(),
+                        &paint_nearest,
+                        Transform::from_translate(ix, iy),
+                        None,
+                    );
+                } else {
+                    let fit = native_tray_box as f32 / src_max as f32;
+                    let dst_w = (src_w as f32 * fit).round().max(1.0);
+                    let dst_h = (src_h as f32 * fit).round().max(1.0);
+                    let ix = (cx0 + (cell - dst_w) * 0.5).round();
+                    let iy = (cy0 + (cell - dst_h) * 0.5).round();
+                    pm.draw_pixmap(
+                        0,
+                        0,
+                        icon_pm.as_ref(),
+                        &paint_bilinear,
+                        Transform::from_scale(dst_w / src_w as f32, dst_h / src_h as f32)
+                            .post_translate(ix, iy),
+                        None,
+                    );
+                }
 
                 let screen_rect = RECT {
                     left: self.win_x + cx0.round() as i32,
@@ -2080,7 +2142,7 @@ impl FlyoutState {
                     cy0,
                     cx1,
                     cy1,
-                    8.0 * s,
+                    tile_r,
                     true,
                     HitAction::AppTrayIcon {
                         key: item.key,
@@ -2107,30 +2169,46 @@ fn visible_wifi_rows(snap: &SystemSnapshot) -> usize {
     snap.wifi_networks.iter().filter(|n| !n.connected).count()
 }
 
-/// Remaps predominantly bright-white monochrome tray icons to dark charcoal so they remain legible on a white popup.
-fn adapt_icon_for_light_bg(src: &Pixmap) -> Option<Pixmap> {
-    let mut opaque_count: usize = 0;
-    let mut bright_neutral_count: usize = 0;
+/// Smoothly adapts predominantly monochrome tray icons to remain legible on light or dark flyout surfaces.
+fn adapt_icon_for_bg(src: &Pixmap, is_dark_bg: bool) -> Option<Pixmap> {
+    let mut total_w = 0.0_f32;
+    let mut neutral_w = 0.0_f32;
+    let mut bright_neutral_w = 0.0_f32;
+    let mut dark_neutral_w = 0.0_f32;
 
     for px in src.data().chunks_exact(4) {
         let a = px[3];
-        if a < 48 {
+        if a < 24 {
             continue;
         }
-        opaque_count += 1;
         let af = a as f32 / 255.0;
-        let r = ((px[0] as f32 / af).round() as u32).min(255);
-        let g = ((px[1] as f32 / af).round() as u32).min(255);
-        let b = ((px[2] as f32 / af).round() as u32).min(255);
+        let r = (px[0] as f32 / af).min(255.0);
+        let g = (px[1] as f32 / af).min(255.0);
+        let b = (px[2] as f32 / af).min(255.0);
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
-        let lum = (r + g + b) / 3;
-        if max_c - min_c <= 32 && lum >= 195 {
-            bright_neutral_count += 1;
+        let lum = (r + g + b) / 3.0;
+
+        total_w += af;
+        if max_c - min_c <= 36.0 {
+            neutral_w += af;
+            if lum >= 185.0 {
+                bright_neutral_w += af;
+            } else if lum <= 75.0 {
+                dark_neutral_w += af;
+            }
         }
     }
 
-    if opaque_count == 0 || bright_neutral_count * 100 < opaque_count * 55 {
+    if total_w <= 0.0 || (neutral_w / total_w) < 0.65 {
+        return None;
+    }
+
+    if !is_dark_bg {
+        if (bright_neutral_w / total_w) < 0.55 {
+            return None;
+        }
+    } else if (dark_neutral_w / total_w) < 0.55 {
         return None;
     }
 
@@ -2141,15 +2219,19 @@ fn adapt_icon_for_light_bg(src: &Pixmap) -> Option<Pixmap> {
             continue;
         }
         let af = a as f32 / 255.0;
-        let r = ((px[0] as f32 / af).round() as u32).min(255);
-        let g = ((px[1] as f32 / af).round() as u32).min(255);
-        let b = ((px[2] as f32 / af).round() as u32).min(255);
+        let r = (px[0] as f32 / af).min(255.0);
+        let g = (px[1] as f32 / af).min(255.0);
+        let b = (px[2] as f32 / af).min(255.0);
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
-        let lum = (r + g + b) / 3;
-        if max_c - min_c <= 40 && lum >= 150 {
-            let dark = (255 - lum).clamp(24, 90) as f32;
-            let pm_val = (dark * af).round().min(a as f32) as u8;
+        if max_c - min_c <= 44.0 {
+            let lum = (r + g + b) / 3.0;
+            let new_l = if !is_dark_bg {
+                (36.0 + (255.0 - lum) * (184.0 / 255.0)).clamp(36.0, 220.0)
+            } else {
+                (236.0 - lum * (180.0 / 255.0)).clamp(56.0, 236.0)
+            };
+            let pm_val = (new_l * af).round().min(a as f32) as u8;
             px[0] = pm_val;
             px[1] = pm_val;
             px[2] = pm_val;
@@ -2756,9 +2838,11 @@ fn dispatch_action(action: HitAction) {
         }
         HitAction::ConnectWifi(ssid) => {
             sysctrl::connect_wifi(ssid);
+            on_sysctrl_updated();
         }
         HitAction::DisconnectWifi => {
             sysctrl::disconnect_wifi();
+            on_sysctrl_updated();
         }
         HitAction::PrevMonth => {
             FLYOUT.with(|f| {
@@ -2842,6 +2926,7 @@ unsafe extern "system" fn flyout_wndproc(
                 let kind = FLYOUT.with(|f| f.borrow().as_ref().and_then(|s| s.visible_kind));
                 match kind {
                     Some(FlyoutKind::ControlCenter) => sysctrl::request_refresh_all(),
+                    Some(FlyoutKind::Wifi) => sysctrl::request_wifi_refresh(false),
                     Some(FlyoutKind::AppTray) => {
                         if systray::prune_dead() {
                             on_systray_updated();
@@ -3067,5 +3152,78 @@ unsafe extern "system" fn flyout_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid_pixmap(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Pixmap {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        let af = a as f32 / 255.0;
+        let pr = (r as f32 * af).round().min(a as f32) as u8;
+        let pg = (g as f32 * af).round().min(a as f32) as u8;
+        let pb = (b as f32 * af).round().min(a as f32) as u8;
+        for px in pm.data_mut().chunks_exact_mut(4) {
+            px[0] = pr;
+            px[1] = pg;
+            px[2] = pb;
+            px[3] = a;
+        }
+        pm
+    }
+
+    #[test]
+    fn adapt_white_monochrome_for_light_bg_is_smooth_and_monotonic() {
+        let mut pm = make_solid_pixmap(8, 1, 255, 255, 255, 255);
+        // Set a descending neutral ramp across the last 3 pixels (200, 140, 80)
+        for (i, lum) in [200u8, 140, 80].iter().enumerate() {
+            let o = (5 + i) * 4;
+            pm.data_mut()[o] = *lum;
+            pm.data_mut()[o + 1] = *lum;
+            pm.data_mut()[o + 2] = *lum;
+            pm.data_mut()[o + 3] = 255;
+        }
+        let adapted = adapt_icon_for_bg(&pm, false).expect("should adapt white mono");
+        let d = adapted.data();
+        // Pure white -> dark charcoal (~36), darker input -> smoothly brighter output (no cliff at 150)
+        assert_eq!(d[0], 36);
+        let l200 = d[5 * 4];
+        let l140 = d[6 * 4];
+        let l80 = d[7 * 4];
+        assert!(d[0] < l200 && l200 < l140 && l140 < l80);
+        // Dark bg leaves white monochrome alone
+        assert!(adapt_icon_for_bg(&pm, true).is_none());
+    }
+
+    #[test]
+    fn adapt_black_monochrome_for_dark_bg() {
+        let pm = make_solid_pixmap(4, 4, 10, 10, 10, 255);
+        let adapted = adapt_icon_for_bg(&pm, true).expect("should adapt dark mono");
+        assert!(adapted.data()[0] >= 220);
+        assert!(adapt_icon_for_bg(&pm, false).is_none());
+    }
+
+    #[test]
+    fn adapt_leaves_colored_icons_and_preserves_accents() {
+        let colored = make_solid_pixmap(4, 4, 20, 120, 255, 255);
+        assert!(adapt_icon_for_bg(&colored, false).is_none());
+        assert!(adapt_icon_for_bg(&colored, true).is_none());
+
+        // White monochrome with a green checkmark accent (25% green)
+        let mut with_accent = make_solid_pixmap(4, 4, 255, 255, 255, 255);
+        for i in 0..4 {
+            let o = i * 4;
+            with_accent.data_mut()[o] = 30;
+            with_accent.data_mut()[o + 1] = 200;
+            with_accent.data_mut()[o + 2] = 60;
+            with_accent.data_mut()[o + 3] = 255;
+        }
+        let adapted = adapt_icon_for_bg(&with_accent, false).expect("should adapt neutral pixels");
+        // Green accent untouched
+        assert_eq!(&adapted.data()[0..4], &[30, 200, 60, 255]);
+        // White body remapped to dark charcoal
+        assert_eq!(adapted.data()[4 * 4], 36);
     }
 }

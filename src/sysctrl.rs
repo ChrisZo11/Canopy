@@ -2,6 +2,7 @@ use crate::msg::{INJECT_MAGIC, WM_APP_SYSCTRL_UPDATED};
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -31,17 +32,24 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPROPKEY, DEVPROPTYPE,
     DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
-    wlan_connection_mode_profile, wlan_intf_opcode_current_connection, WlanCloseHandle,
+    dot11_BSS_type_any, dot11_BSS_type_independent, dot11_BSS_type_infrastructure,
+    wlan_connection_mode_discovery_unsecure, wlan_connection_mode_profile,
+    wlan_interface_state_associating, wlan_interface_state_authenticating,
+    wlan_interface_state_connected, wlan_interface_state_discovering,
+    wlan_interface_state_not_ready, wlan_intf_opcode_current_connection, WlanCloseHandle,
     WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
-    WlanOpenHandle, WlanQueryInterface, WlanScan, WLAN_AVAILABLE_NETWORK,
-    WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanScan, DOT11_BSS_TYPE, DOT11_SSID,
+    WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+    WLAN_INTERFACE_STATE, WLAN_PROFILE_INFO, WLAN_PROFILE_INFO_LIST,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -131,6 +139,7 @@ pub struct SystemSnapshot {
     pub wifi_signal: u8,
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_scanning: bool,
+    pub wifi_connecting_ssid: Option<String>,
     pub bt_available: bool,
     pub bt_on: bool,
     pub bt_devices: Vec<BtDevice>,
@@ -160,6 +169,7 @@ impl Default for SystemSnapshot {
             wifi_signal: 0,
             wifi_networks: Vec::new(),
             wifi_scanning: false,
+            wifi_connecting_ssid: None,
             bt_available: false,
             bt_on: false,
             bt_devices: Vec::new(),
@@ -189,7 +199,8 @@ enum Cmd {
     SetBrightness(u8),
     SetWifiRadio(bool),
     SetBtRadio(bool),
-    ConnectWifi(String),
+    ConnectWifi(String, u64),
+    FinishWifiConnect(u64),
     DisconnectWifi,
     MediaAction(MediaAction),
     Shutdown,
@@ -198,6 +209,7 @@ enum Cmd {
 static SNAPSHOT: OnceLock<Arc<Mutex<SystemSnapshot>>> = OnceLock::new();
 static CMD_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+static WIFI_CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn snap_arc() -> &'static Arc<Mutex<SystemSnapshot>> {
     SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(SystemSnapshot::default())))
@@ -309,8 +321,14 @@ pub fn set_brightness(pct: u8) {
 }
 
 pub fn set_wifi_radio(on: bool) {
+    if !on {
+        WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     if let Ok(mut s) = snap_arc().lock() {
         s.wifi_on = on;
+        if !on {
+            s.wifi_connecting_ssid = None;
+        }
     }
     send_cmd(Cmd::SetWifiRadio(on));
 }
@@ -323,10 +341,18 @@ pub fn set_bt_radio(on: bool) {
 }
 
 pub fn connect_wifi(ssid: String) {
-    send_cmd(Cmd::ConnectWifi(ssid));
+    let gen = WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut s) = snap_arc().lock() {
+        s.wifi_connecting_ssid = Some(ssid.clone());
+    }
+    send_cmd(Cmd::ConnectWifi(ssid, gen));
 }
 
 pub fn disconnect_wifi() {
+    WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut s) = snap_arc().lock() {
+        s.wifi_connecting_ssid = None;
+    }
     send_cmd(Cmd::DisconnectWifi);
 }
 
@@ -639,10 +665,61 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                 refresh_bluetooth();
                 notify_core(core_raw);
             }
-            Cmd::ConnectWifi(ssid) => {
-                wlan_connect_ssid(&ssid);
-                thread::sleep(Duration::from_millis(600));
+            Cmd::ConnectWifi(ssid, gen) => {
+                if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
+                    continue;
+                }
+                match wlan_connect_ssid(&ssid) {
+                    Ok(()) => {
+                        let tx_watch = tx.clone();
+                        let _ = thread::Builder::new()
+                            .name("wifi-connect-watch".into())
+                            .spawn(move || {
+                                for delay_ms in [400_u64, 700, 900, 1100, 1400, 1800, 2200] {
+                                    thread::sleep(Duration::from_millis(delay_ms));
+                                    if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
+                                        return;
+                                    }
+                                    let done = snap_arc()
+                                        .lock()
+                                        .map(|s| {
+                                            !s.wifi_on
+                                                || s.wifi_ssid.as_deref() == Some(ssid.as_str())
+                                        })
+                                        .unwrap_or(false);
+                                    if done {
+                                        return;
+                                    }
+                                    if tx_watch.send(Cmd::RefreshWifi(false)).is_err() {
+                                        return;
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(500));
+                                if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                                    let _ = tx_watch.send(Cmd::FinishWifiConnect(gen));
+                                }
+                            });
+                    }
+                    Err(_) => {
+                        if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                            if let Ok(mut s) = snap_arc().lock() {
+                                s.wifi_connecting_ssid = None;
+                            }
+                        }
+                        refresh_wifi(false, &tx);
+                        notify_core(core_raw);
+                    }
+                }
+            }
+            Cmd::FinishWifiConnect(gen) => {
                 refresh_wifi(false, &tx);
+                if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                    if let Ok(mut s) = snap_arc().lock() {
+                        if s.wifi_connecting_ssid != s.wifi_ssid {
+                            s.wifi_connecting_ssid = None;
+                        }
+                    }
+                }
                 notify_core(core_raw);
             }
             Cmd::DisconnectWifi => {
@@ -741,6 +818,56 @@ fn ssid_to_string(len: u32, raw: &[u8; 32]) -> String {
     String::from_utf8_lossy(&raw[..n]).into_owned()
 }
 
+fn normalize_profile_bss_type(raw: DOT11_BSS_TYPE) -> DOT11_BSS_TYPE {
+    if raw.0 == 0 {
+        dot11_BSS_type_infrastructure
+    } else {
+        raw
+    }
+}
+
+fn normalize_discovery_bss_type(raw: DOT11_BSS_TYPE) -> DOT11_BSS_TYPE {
+    if raw == dot11_BSS_type_independent {
+        dot11_BSS_type_independent
+    } else {
+        dot11_BSS_type_infrastructure
+    }
+}
+
+fn pick_wifi_interface_index(states: &[WLAN_INTERFACE_STATE]) -> Option<usize> {
+    if states.is_empty() {
+        return None;
+    }
+    states
+        .iter()
+        .position(|&st| st == wlan_interface_state_connected)
+        .or_else(|| states.iter().position(|&st| st != wlan_interface_state_not_ready))
+        .or(Some(0))
+}
+
+unsafe fn pick_wifi_interface(
+    list: &WLAN_INTERFACE_INFO_LIST,
+) -> Option<(GUID, WLAN_INTERFACE_STATE)> {
+    let count = list.dwNumberOfItems as usize;
+    if count == 0 {
+        return None;
+    }
+    let ifaces = std::slice::from_raw_parts(list.InterfaceInfo.as_ptr(), count);
+    let states: Vec<WLAN_INTERFACE_STATE> = ifaces.iter().map(|i| i.isState).collect();
+    let idx = pick_wifi_interface_index(&states)?;
+    Some((ifaces[idx].InterfaceGuid, ifaces[idx].isState))
+}
+
+fn extract_wide_z(buf: &[u16]) -> Option<Vec<u16>> {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if end == 0 {
+        return None;
+    }
+    let mut out = buf[..end].to_vec();
+    out.push(0);
+    Some(out)
+}
+
 fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
     unsafe {
         let mut neg_ver: u32 = 0;
@@ -761,8 +888,7 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
             return;
         }
 
-        let count = (*list_ptr).dwNumberOfItems as usize;
-        if count == 0 {
+        let Some((guid, iface_state)) = pick_wifi_interface(&*list_ptr) else {
             WlanFreeMemory(list_ptr as *const c_void);
             let _ = WlanCloseHandle(handle, None);
             if let Ok(mut s) = snap_arc().lock() {
@@ -770,12 +896,10 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                 s.wifi_ssid = None;
                 s.wifi_networks.clear();
                 s.wifi_scanning = false;
+                s.wifi_connecting_ssid = None;
             }
             return;
-        }
-
-        let iface = &(*list_ptr).InterfaceInfo[0];
-        let guid = iface.InterfaceGuid;
+        };
 
         if trigger_scan {
             let _ = WlanScan(handle, &guid, None, None, None);
@@ -789,6 +913,7 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
         // Query current connection
         let mut cur_ssid: Option<String> = None;
         let mut cur_signal: u8 = 0;
+        let mut os_connecting_ssid: Option<String> = None;
         let mut data_size: u32 = 0;
         let mut data_ptr: *mut c_void = std::ptr::null_mut();
         if WlanQueryInterface(
@@ -806,8 +931,15 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
             let dot = &attrs.wlanAssociationAttributes.dot11Ssid;
             let s = ssid_to_string(dot.uSSIDLength, &dot.ucSSID);
             if !s.is_empty() {
-                cur_ssid = Some(s);
-                cur_signal = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+                if attrs.isState == wlan_interface_state_connected {
+                    cur_ssid = Some(s);
+                    cur_signal = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
+                } else if attrs.isState == wlan_interface_state_associating
+                    || attrs.isState == wlan_interface_state_authenticating
+                    || attrs.isState == wlan_interface_state_discovering
+                {
+                    os_connecting_ssid = Some(s);
+                }
             }
             WlanFreeMemory(data_ptr);
         }
@@ -836,8 +968,13 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                 }
                 let signal = net.wlanSignalQuality.min(100) as u8;
                 let secured = net.bSecurityEnabled.as_bool();
-                let connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0
-                    || cur_ssid.as_deref() == Some(ssid.as_str());
+                let connected = cur_ssid.as_deref() == Some(ssid.as_str())
+                    || (iface_state == wlan_interface_state_connected
+                        && (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0);
+                if cur_ssid.is_none() && connected {
+                    cur_ssid = Some(ssid.clone());
+                    cur_signal = signal;
+                }
                 let has_profile = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
 
                 dedup
@@ -873,77 +1010,161 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
 
         if let Ok(mut s) = snap_arc().lock() {
             s.wifi_available = true;
-            s.wifi_ssid = cur_ssid;
+            s.wifi_ssid = cur_ssid.clone();
             s.wifi_signal = cur_signal;
             s.wifi_networks = networks;
             if !trigger_scan {
                 s.wifi_scanning = false;
             }
+            if !s.wifi_on {
+                s.wifi_connecting_ssid = None;
+            } else if cur_ssid.is_some() && s.wifi_connecting_ssid == cur_ssid {
+                s.wifi_connecting_ssid = None;
+            } else if os_connecting_ssid.is_some() {
+                s.wifi_connecting_ssid = os_connecting_ssid;
+            }
         }
     }
 }
 
-fn wlan_connect_ssid(ssid: &str) {
+fn wlan_connect_ssid(ssid: &str) -> Result<(), u32> {
     unsafe {
         let mut neg_ver: u32 = 0;
         let mut handle = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
-            return;
+        let rc = WlanOpenHandle(2, None, &mut neg_ver, &mut handle);
+        if rc != 0 {
+            log::warn!("WlanOpenHandle failed for '{ssid}' (win32 error {rc})");
+            return Err(rc);
         }
+
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            if (*list_ptr).dwNumberOfItems > 0 {
-                let guid = (*list_ptr).InterfaceInfo[0].InterfaceGuid;
-                // Find matching profile name from available networks
-                let mut profile_wide: Option<Vec<u16>> = None;
-                let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-                if WlanGetAvailableNetworkList(
-                    handle,
-                    &guid,
-                    WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
-                    None,
-                    &mut net_list_ptr,
-                ) == 0
-                    && !net_list_ptr.is_null()
-                {
-                    let net_count = (*net_list_ptr).dwNumberOfItems as usize;
-                    let nets: &[WLAN_AVAILABLE_NETWORK] = std::slice::from_raw_parts(
-                        (*net_list_ptr).Network.as_ptr(),
-                        net_count,
-                    );
-                    for net in nets {
-                        let s = ssid_to_string(net.dot11Ssid.uSSIDLength, &net.dot11Ssid.ucSSID);
-                        if s == ssid && (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 {
-                            let end = net
-                                .strProfileName
-                                .iter()
-                                .position(|&c| c == 0)
-                                .unwrap_or(net.strProfileName.len());
-                            let mut w: Vec<u16> = net.strProfileName[..end].to_vec();
-                            w.push(0);
-                            profile_wide = Some(w);
+        let enum_rc = WlanEnumInterfaces(handle, None, &mut list_ptr);
+        if enum_rc != 0 || list_ptr.is_null() {
+            let _ = WlanCloseHandle(handle, None);
+            let err = if enum_rc != 0 {
+                enum_rc
+            } else {
+                ERROR_INVALID_PARAMETER.0
+            };
+            log::warn!("WlanEnumInterfaces failed for '{ssid}' (win32 error {err})");
+            return Err(err);
+        }
+
+        let Some((guid, _)) = pick_wifi_interface(&*list_ptr) else {
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            log::warn!("No Wi-Fi interface found for '{ssid}'");
+            return Err(ERROR_INVALID_PARAMETER.0);
+        };
+
+        let mut saved_match: Option<(Vec<u16>, DOT11_BSS_TYPE)> = None;
+        let mut open_match: Option<(DOT11_SSID, DOT11_BSS_TYPE)> = None;
+        let mut seen_bss: Option<DOT11_BSS_TYPE> = None;
+
+        let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        if WlanGetAvailableNetworkList(
+            handle,
+            &guid,
+            WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+            None,
+            &mut net_list_ptr,
+        ) == 0
+            && !net_list_ptr.is_null()
+        {
+            let net_count = (*net_list_ptr).dwNumberOfItems as usize;
+            let nets: &[WLAN_AVAILABLE_NETWORK] =
+                std::slice::from_raw_parts((*net_list_ptr).Network.as_ptr(), net_count);
+            for net in nets {
+                let s = ssid_to_string(net.dot11Ssid.uSSIDLength, &net.dot11Ssid.ucSSID);
+                if s != ssid {
+                    continue;
+                }
+                if seen_bss.is_none() {
+                    seen_bss = Some(net.dot11BssType);
+                }
+                if saved_match.is_none() && (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 {
+                    if let Some(w) = extract_wide_z(&net.strProfileName) {
+                        saved_match = Some((w, net.dot11BssType));
+                    }
+                }
+                if open_match.is_none() && !net.bSecurityEnabled.as_bool() {
+                    open_match = Some((net.dot11Ssid, net.dot11BssType));
+                }
+            }
+            WlanFreeMemory(net_list_ptr as *const c_void);
+        }
+
+        if saved_match.is_none() && open_match.is_none() {
+            let mut prof_list_ptr: *mut WLAN_PROFILE_INFO_LIST = std::ptr::null_mut();
+            if WlanGetProfileList(handle, &guid, None, &mut prof_list_ptr) == 0
+                && !prof_list_ptr.is_null()
+            {
+                let prof_count = (*prof_list_ptr).dwNumberOfItems as usize;
+                let profs: &[WLAN_PROFILE_INFO] =
+                    std::slice::from_raw_parts((*prof_list_ptr).ProfileInfo.as_ptr(), prof_count);
+                for prof in profs {
+                    if let Some(w) = extract_wide_z(&prof.strProfileName) {
+                        let name = String::from_utf16_lossy(&w[..w.len() - 1]);
+                        if name == ssid {
+                            saved_match =
+                                Some((w, seen_bss.unwrap_or(dot11_BSS_type_infrastructure)));
                             break;
                         }
                     }
-                    WlanFreeMemory(net_list_ptr as *const c_void);
                 }
-
-                let wide = profile_wide.unwrap_or_else(|| {
-                    OsStr::new(ssid).encode_wide().chain(Some(0)).collect()
-                });
-                let params = WLAN_CONNECTION_PARAMETERS {
-                    wlanConnectionMode: wlan_connection_mode_profile,
-                    strProfile: PCWSTR(wide.as_ptr()),
-                    pDot11Ssid: std::ptr::null_mut(),
-                    pDesiredBssidList: std::ptr::null_mut(),
-                    dot11BssType: Default::default(),
-                    dwFlags: 0,
-                };
-                let _ = WlanConnect(handle, &guid, &params, None);
+                WlanFreeMemory(prof_list_ptr as *const c_void);
             }
-            WlanFreeMemory(list_ptr as *const c_void);
         }
+
+        let connect_with_profile = |wide: &[u16], raw_bss: DOT11_BSS_TYPE| -> u32 {
+            let bss = normalize_profile_bss_type(raw_bss);
+            let mut params = WLAN_CONNECTION_PARAMETERS {
+                wlanConnectionMode: wlan_connection_mode_profile,
+                strProfile: PCWSTR(wide.as_ptr()),
+                pDot11Ssid: std::ptr::null_mut(),
+                pDesiredBssidList: std::ptr::null_mut(),
+                dot11BssType: bss,
+                dwFlags: 0,
+            };
+            let mut rc = WlanConnect(handle, &guid, &params, None);
+            if rc == ERROR_INVALID_PARAMETER.0 && bss != dot11_BSS_type_any {
+                params.dot11BssType = dot11_BSS_type_any;
+                rc = WlanConnect(handle, &guid, &params, None);
+            }
+            rc
+        };
+
+        let rc = if let Some((wide, raw_bss)) = saved_match {
+            connect_with_profile(&wide, raw_bss)
+        } else if let Some((mut dot11_ssid, raw_bss)) = open_match {
+            let bss = normalize_discovery_bss_type(raw_bss);
+            let params = WLAN_CONNECTION_PARAMETERS {
+                wlanConnectionMode: wlan_connection_mode_discovery_unsecure,
+                strProfile: PCWSTR::null(),
+                pDot11Ssid: &mut dot11_ssid,
+                pDesiredBssidList: std::ptr::null_mut(),
+                dot11BssType: bss,
+                dwFlags: 0,
+            };
+            WlanConnect(handle, &guid, &params, None)
+        } else {
+            let wide: Vec<u16> = OsStr::new(ssid).encode_wide().chain(Some(0)).collect();
+            connect_with_profile(&wide, dot11_BSS_type_infrastructure)
+        };
+
+        if rc == 0 {
+            log::info!("WlanConnect initiated for '{ssid}'");
+        } else {
+            log::warn!("WlanConnect failed for '{ssid}' (win32 error {rc})");
+        }
+
+        WlanFreeMemory(list_ptr as *const c_void);
         let _ = WlanCloseHandle(handle, None);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
     }
 }
 
@@ -956,9 +1177,11 @@ fn wlan_disconnect() {
         }
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            if (*list_ptr).dwNumberOfItems > 0 {
-                let guid = (*list_ptr).InterfaceInfo[0].InterfaceGuid;
-                let _ = WlanDisconnect(handle, &guid, None);
+            if let Some((guid, _)) = pick_wifi_interface(&*list_ptr) {
+                let rc = WlanDisconnect(handle, &guid, None);
+                if rc != 0 {
+                    log::warn!("WlanDisconnect failed (win32 error {rc})");
+                }
             }
             WlanFreeMemory(list_ptr as *const c_void);
         }
@@ -1742,5 +1965,91 @@ fn send_media_key(vk: VIRTUAL_KEY) {
     ];
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::NetworkManagement::WiFi::wlan_interface_state_disconnected;
+
+    #[test]
+    fn normalize_profile_bss_type_handles_zero_and_preserves_valid_values() {
+        assert_eq!(
+            normalize_profile_bss_type(DOT11_BSS_TYPE(0)),
+            dot11_BSS_type_infrastructure
+        );
+        assert_eq!(
+            normalize_profile_bss_type(dot11_BSS_type_infrastructure),
+            dot11_BSS_type_infrastructure
+        );
+        assert_eq!(
+            normalize_profile_bss_type(dot11_BSS_type_independent),
+            dot11_BSS_type_independent
+        );
+        assert_eq!(
+            normalize_profile_bss_type(dot11_BSS_type_any),
+            dot11_BSS_type_any
+        );
+    }
+
+    #[test]
+    fn normalize_discovery_bss_type_avoids_zero_and_any() {
+        assert_eq!(
+            normalize_discovery_bss_type(DOT11_BSS_TYPE(0)),
+            dot11_BSS_type_infrastructure
+        );
+        assert_eq!(
+            normalize_discovery_bss_type(dot11_BSS_type_any),
+            dot11_BSS_type_infrastructure
+        );
+        assert_eq!(
+            normalize_discovery_bss_type(dot11_BSS_type_infrastructure),
+            dot11_BSS_type_infrastructure
+        );
+        assert_eq!(
+            normalize_discovery_bss_type(dot11_BSS_type_independent),
+            dot11_BSS_type_independent
+        );
+    }
+
+    #[test]
+    fn pick_wifi_interface_index_prefers_connected_then_ready() {
+        assert_eq!(pick_wifi_interface_index(&[]), None);
+        assert_eq!(
+            pick_wifi_interface_index(&[
+                wlan_interface_state_disconnected,
+                wlan_interface_state_connected,
+            ]),
+            Some(1)
+        );
+        assert_eq!(
+            pick_wifi_interface_index(&[
+                wlan_interface_state_not_ready,
+                wlan_interface_state_disconnected,
+            ]),
+            Some(1)
+        );
+        assert_eq!(
+            pick_wifi_interface_index(&[
+                wlan_interface_state_not_ready,
+                wlan_interface_state_not_ready,
+            ]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn extract_wide_z_handles_empty_null_terminated_and_full_buffers() {
+        assert_eq!(extract_wide_z(&[]), None);
+        assert_eq!(extract_wide_z(&[0, 65, 66]), None);
+        assert_eq!(
+            extract_wide_z(&[b'o' as u16, b'h' as u16, 0, b'x' as u16]),
+            Some(vec![b'o' as u16, b'h' as u16, 0])
+        );
+        assert_eq!(
+            extract_wide_z(&[b'a' as u16, b'b' as u16]),
+            Some(vec![b'a' as u16, b'b' as u16, 0])
+        );
     }
 }

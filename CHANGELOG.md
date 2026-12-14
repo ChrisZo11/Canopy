@@ -2,6 +2,12 @@
 
 All notable changes to MacShell will be documented in this file.
 
+## [0.1.2] - 2026-12-14
+
+### Changed & Fixed
+- **Wi-Fi connection & flyout reliability (`src/sysctrl.rs`, `src/flyout.rs`):** Improved Wi-Fi interface selection, BSS type normalization, and wide-string profile handling; enabled direct connection for saved and open networks; added `"Connecting…"` status indicators in Control Center and Wi-Fi flyout rows, plus unit tests.
+- **System Tray high-DPI icons & rendering (`src/systray.rs`, `src/gfx/icons.rs`, `src/flyout.rs`):** Added high-resolution executable icon upgrades for matching tray icons (skipping generic host processes and badged/mismatched icons), area-averaged pixmap downsampling (`downsample_pixmap_area`), rounded icon tiles, and smoother monochrome icon contrast adaptation for light and dark flyout surfaces, plus unit tests.
+
 ## [0.1.1] - 2026-12-14
 
 ### Changed & Fixed

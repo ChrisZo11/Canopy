@@ -2,14 +2,14 @@ use crate::gfx::shapes::{fill_path, rounded_rect};
 use crate::gfx::text::{draw_text, measure, FontKind};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use tiny_skia::{Color, Pixmap};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP,
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
@@ -17,6 +17,7 @@ use windows::Win32::UI::Shell::{
 
 thread_local! {
     static ICON_CACHE: RefCell<HashMap<String, Pixmap>> = RefCell::new(HashMap::new());
+    static EXE_ICON_CACHE: RefCell<HashMap<String, Option<Pixmap>>> = RefCell::new(HashMap::new());
 }
 
 pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
@@ -34,9 +35,100 @@ pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
     pixmap
 }
 
+pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
+    if path.is_empty() {
+        return None;
+    }
+    let key = path.to_ascii_lowercase();
+    if let Some(existing) = EXE_ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return existing;
+    }
+    let pixmap = load_shell_icon(path, 128);
+    EXE_ICON_CACHE.with(|c| {
+        c.borrow_mut().insert(key, pixmap.clone());
+    });
+    pixmap
+}
+
 #[allow(dead_code)]
 pub fn clear_cache() {
     ICON_CACHE.with(|c| c.borrow_mut().clear());
+    EXE_ICON_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Exact 2D box/area-averaging resampler on premultiplied RGBA `Pixmap`s.
+pub fn downsample_pixmap_area(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    if sw == dst_w && sh == dst_h {
+        return Some(src.clone());
+    }
+
+    let mut dst = Pixmap::new(dst_w, dst_h)?;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+
+    let scale_x = sw as f32 / dst_w as f32;
+    let scale_y = sh as f32 / dst_h as f32;
+
+    for dy in 0..dst_h {
+        let sy0 = dy as f32 * scale_y;
+        let sy1 = (dy + 1) as f32 * scale_y;
+        let iy0 = (sy0.floor() as u32).min(sh - 1);
+        let iy1 = ((sy1.ceil() as u32).saturating_sub(1)).min(sh - 1);
+
+        for dx in 0..dst_w {
+            let sx0 = dx as f32 * scale_x;
+            let sx1 = (dx + 1) as f32 * scale_x;
+            let ix0 = (sx0.floor() as u32).min(sw - 1);
+            let ix1 = ((sx1.ceil() as u32).saturating_sub(1)).min(sw - 1);
+
+            let mut sr = 0.0_f32;
+            let mut sg = 0.0_f32;
+            let mut sb = 0.0_f32;
+            let mut sa = 0.0_f32;
+            let mut total_w = 0.0_f32;
+
+            for sy in iy0..=iy1 {
+                let wy = (sy1.min((sy + 1) as f32) - sy0.max(sy as f32)).max(0.0);
+                if wy == 0.0 {
+                    continue;
+                }
+                let row_off = (sy * sw) as usize;
+                for sx in ix0..=ix1 {
+                    let wx = (sx1.min((sx + 1) as f32) - sx0.max(sx as f32)).max(0.0);
+                    if wx == 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let o = (row_off + sx as usize) * 4;
+                    sr += src_data[o] as f32 * w;
+                    sg += src_data[o + 1] as f32 * w;
+                    sb += src_data[o + 2] as f32 * w;
+                    sa += src_data[o + 3] as f32 * w;
+                    total_w += w;
+                }
+            }
+
+            let out_off = ((dy * dst_w + dx) * 4) as usize;
+            if total_w > 0.0 {
+                let a = (sa / total_w).round().clamp(0.0, 255.0) as u8;
+                let a_f = a as f32;
+                dst_data[out_off] = (sr / total_w).round().clamp(0.0, a_f) as u8;
+                dst_data[out_off + 1] = (sg / total_w).round().clamp(0.0, a_f) as u8;
+                dst_data[out_off + 2] = (sb / total_w).round().clamp(0.0, a_f) as u8;
+                dst_data[out_off + 3] = a;
+            }
+        }
+    }
+
+    Some(dst)
 }
 
 fn load_shell_icon(path: &str, size: i32) -> Option<Pixmap> {
@@ -54,7 +146,18 @@ fn load_shell_icon(path: &str, size: i32) -> Option<Pixmap> {
             )
             .ok()?;
 
-        let res = hbitmap_to_pixmap(hbmp, size as u32, size as u32);
+        let mut bmp = BITMAP::default();
+        let got = GetObjectW(
+            hbmp,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut BITMAP as *mut c_void),
+        );
+        let (bw, bh) = if got != 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+            (bmp.bmWidth as u32, bmp.bmHeight as u32)
+        } else {
+            (size as u32, size as u32)
+        };
+        let res = hbitmap_to_pixmap(hbmp, bw, bh);
         let _ = DeleteObject(hbmp);
         res
     }
@@ -154,4 +257,49 @@ pub fn make_fallback_icon(name: &str, size: u32) -> Pixmap {
         Color::from_rgba8(255, 255, 255, 255),
     );
     pixmap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_preserves_solid_and_premultiplied_invariants() {
+        let mut src = Pixmap::new(128, 128).unwrap();
+        for px in src.data_mut().chunks_exact_mut(4) {
+            px[0] = 120;
+            px[1] = 60;
+            px[2] = 30;
+            px[3] = 200;
+        }
+        let dst = downsample_pixmap_area(&src, 24, 24).unwrap();
+        assert_eq!(dst.width(), 24);
+        assert_eq!(dst.height(), 24);
+        for px in dst.data().chunks_exact(4) {
+            assert_eq!(px, [120, 60, 30, 200]);
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+    }
+
+    #[test]
+    fn downsample_averages_stripes_with_transparency() {
+        let mut src = Pixmap::new(4, 4).unwrap();
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let o = ((y * 4 + x) * 4) as usize;
+                if x < 2 {
+                    // Opaque red
+                    src.data_mut()[o] = 200;
+                    src.data_mut()[o + 1] = 0;
+                    src.data_mut()[o + 2] = 0;
+                    src.data_mut()[o + 3] = 200;
+                } else {
+                    // Transparent
+                    src.data_mut()[o..o + 4].fill(0);
+                }
+            }
+        }
+        let dst = downsample_pixmap_area(&src, 1, 1).unwrap();
+        assert_eq!(dst.data(), &[100, 0, 0, 100]);
+    }
 }

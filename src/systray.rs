@@ -664,6 +664,7 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         hicon_to_pixmap(windows::Win32::UI::WindowsAndMessaging::HICON(
             parsed.hicon_raw as *mut c_void,
         ))
+        .map(|pm| upgrade_tray_icon_if_matching(pm, parsed.hwnd))
     } else {
         None
     };
@@ -873,14 +874,10 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
     );
 
     let mut any_alpha = false;
-    let mut has_straight_alpha = false;
     for px in color_buf.chunks_exact(4) {
-        let a = px[3];
-        if a != 0 {
+        if px[3] != 0 {
             any_alpha = true;
-            if px[2] > a || px[1] > a || px[0] > a {
-                has_straight_alpha = true;
-            }
+            break;
         }
     }
 
@@ -910,22 +907,11 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
     let dst = pixmap.data_mut();
     if any_alpha {
         for (src, out) in color_buf.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            let b = src[0];
-            let g = src[1];
-            let r = src[2];
-            let a = src[3];
-            if has_straight_alpha {
-                let af = a as f32 / 255.0;
-                out[0] = (r as f32 * af).round() as u8;
-                out[1] = (g as f32 * af).round() as u8;
-                out[2] = (b as f32 * af).round() as u8;
-                out[3] = a;
-            } else {
-                out[0] = r.min(a);
-                out[1] = g.min(a);
-                out[2] = b.min(a);
-                out[3] = a;
-            }
+            let a = src[3] as u32;
+            out[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+            out[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+            out[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+            out[3] = src[3];
         }
     } else if !mask_buf.is_empty() {
         for ((src, m), out) in color_buf
@@ -934,6 +920,12 @@ unsafe fn extract_color_icon_pixmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Op
             .zip(dst.chunks_exact_mut(4))
         {
             if m[0] == 0 && m[1] == 0 && m[2] == 0 {
+                out[0] = src[2];
+                out[1] = src[1];
+                out[2] = src[0];
+                out[3] = 255;
+            } else if src[0] != 0 || src[1] != 0 || src[2] != 0 {
+                // Preserve XOR-mask pixel color as opaque instead of discarding
                 out[0] = src[2];
                 out[1] = src[1];
                 out[2] = src[0];
@@ -1092,4 +1084,297 @@ unsafe extern "system" fn systray_proxy_wndproc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn is_generic_host_exe(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "rundll32.exe"
+            | "svchost.exe"
+            | "dllhost.exe"
+            | "sihost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "applicationframehost.exe"
+            | "conhost.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "mshta.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "python.exe"
+            | "pythonw.exe"
+    )
+}
+
+fn crop_visible_square(pm: &Pixmap) -> Option<Pixmap> {
+    let w = pm.width();
+    let h = pm.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let data = pm.data();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        for x in 0..w {
+            let a = data[((y * w + x) * 4 + 3) as usize];
+            if a >= 24 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let side = bw.max(bh).max(1);
+    let ox = ((side - bw) / 2) as i32;
+    let oy = ((side - bh) / 2) as i32;
+
+    let mut out = Pixmap::new(side, side)?;
+    let out_data = out.data_mut();
+
+    for sy in min_y..=max_y {
+        let dy = (sy - min_y) as i32 + oy;
+        for sx in min_x..=max_x {
+            let dx = (sx - min_x) as i32 + ox;
+            if dx >= 0 && dy >= 0 && (dx as u32) < side && (dy as u32) < side {
+                let si = ((sy * w + sx) * 4) as usize;
+                let di = (((dy as u32) * side + (dx as u32)) * 4) as usize;
+                out_data[di..di + 4].copy_from_slice(&data[si..si + 4]);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn resample_pixmap_box(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if sw >= dst_w && sh >= dst_h {
+        return icons::downsample_pixmap_area(src, dst_w, dst_h);
+    }
+    // Bilinear resample for tiny cropped icons (< 16px)
+    let mut dst = Pixmap::new(dst_w, dst_h)?;
+    let sdata = src.data();
+    let ddata = dst.data_mut();
+    for dy in 0..dst_h {
+        let fy = ((dy as f32 + 0.5) * sh as f32 / dst_h as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy1 = fy - y0 as f32;
+        let wy0 = 1.0 - wy1;
+        for dx in 0..dst_w {
+            let fx =
+                ((dx as f32 + 0.5) * sw as f32 / dst_w as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx1 = fx - x0 as f32;
+            let wx0 = 1.0 - wx1;
+
+            let idx00 = ((y0 * sw + x0) * 4) as usize;
+            let idx10 = ((y0 * sw + x1) * 4) as usize;
+            let idx01 = ((y1 * sw + x0) * 4) as usize;
+            let idx11 = ((y1 * sw + x1) * 4) as usize;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let o = ((dy * dst_w + dx) * 4) as usize;
+            let a = (sdata[idx00 + 3] as f32 * w00
+                + sdata[idx10 + 3] as f32 * w10
+                + sdata[idx01 + 3] as f32 * w01
+                + sdata[idx11 + 3] as f32 * w11)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let a_f = a as f32;
+            for c in 0..3 {
+                let v = sdata[idx00 + c] as f32 * w00
+                    + sdata[idx10 + c] as f32 * w10
+                    + sdata[idx01 + c] as f32 * w01
+                    + sdata[idx11 + c] as f32 * w11;
+                ddata[o + c] = v.round().clamp(0.0, a_f) as u8;
+            }
+            ddata[o + 3] = a;
+        }
+    }
+    Some(dst)
+}
+
+fn should_upgrade_to_hires(tray: &Pixmap, exe: &Pixmap) -> bool {
+    let Some(tc) = crop_visible_square(tray) else {
+        return false;
+    };
+    let Some(ec) = crop_visible_square(exe) else {
+        return false;
+    };
+    let Some(t16) = resample_pixmap_box(&tc, 16, 16) else {
+        return false;
+    };
+    let Some(e16) = resample_pixmap_box(&ec, 16, 16) else {
+        return false;
+    };
+
+    let td = t16.data();
+    let ed = e16.data();
+    let mut soft_inter = 0.0_f32;
+    let mut soft_union = 0.0_f32;
+    let mut overlap_w = 0.0_f32;
+    let mut color_diff_sum = 0.0_f32;
+    let mut high_diff_w = 0.0_f32;
+
+    for (tp, ep) in td.chunks_exact(4).zip(ed.chunks_exact(4)) {
+        let a1 = tp[3] as f32 / 255.0;
+        let a2 = ep[3] as f32 / 255.0;
+        soft_inter += a1.min(a2);
+        soft_union += a1.max(a2);
+
+        if tp[3] >= 64 && ep[3] >= 64 {
+            let r1 = (tp[0] as f32 / a1).min(255.0);
+            let g1 = (tp[1] as f32 / a1).min(255.0);
+            let b1 = (tp[2] as f32 / a1).min(255.0);
+            let r2 = (ep[0] as f32 / a2).min(255.0);
+            let g2 = (ep[1] as f32 / a2).min(255.0);
+            let b2 = (ep[2] as f32 / a2).min(255.0);
+
+            let d = ((r1 - r2).abs() + (g1 - g2).abs() + (b1 - b2).abs()) / (3.0 * 255.0);
+            let w = a1.min(a2);
+            overlap_w += w;
+            color_diff_sum += d * w;
+            if d > 0.36 {
+                high_diff_w += w;
+            }
+        }
+    }
+
+    if soft_union < 4.0 || (soft_inter / soft_union) < 0.62 {
+        return false;
+    }
+    if overlap_w < 4.0 {
+        return false;
+    }
+    let mean_diff = color_diff_sum / overlap_w;
+    let badge_frac = high_diff_w / overlap_w;
+    mean_diff <= 0.18 && badge_frac <= 0.06
+}
+
+fn upgrade_tray_icon_if_matching(tray_pm: Pixmap, hwnd: HWND) -> Pixmap {
+    if tray_pm.width() >= 32 && tray_pm.height() >= 32 {
+        return tray_pm;
+    }
+    let Some(exe_path) = query_exe_path(hwnd) else {
+        return tray_pm;
+    };
+    if is_generic_host_exe(&exe_path) {
+        return tray_pm;
+    }
+    let Some(exe_pm) = icons::get_exe_icon_opt(&exe_path) else {
+        return tray_pm;
+    };
+    if exe_pm.width() > tray_pm.width()
+        && exe_pm.height() > tray_pm.height()
+        && should_upgrade_to_hires(&tray_pm, &exe_pm)
+    {
+        exe_pm
+    } else {
+        tray_pm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_circle_icon(size: u32, margin: u32, r: u8, g: u8, b: u8) -> Pixmap {
+        let mut pm = Pixmap::new(size, size).unwrap();
+        let cx = size as f32 * 0.5;
+        let cy = size as f32 * 0.5;
+        let rad = (size as f32 * 0.5 - margin as f32).max(1.0);
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                if dx * dx + dy * dy <= rad * rad {
+                    let o = ((y * size + x) * 4) as usize;
+                    pm.data_mut()[o] = r;
+                    pm.data_mut()[o + 1] = g;
+                    pm.data_mut()[o + 2] = b;
+                    pm.data_mut()[o + 3] = 255;
+                }
+            }
+        }
+        pm
+    }
+
+    #[test]
+    fn generic_host_exe_filtering() {
+        assert!(is_generic_host_exe(r"C:\Windows\explorer.exe"));
+        assert!(is_generic_host_exe(r"C:\Windows\System32\svchost.exe"));
+        assert!(is_generic_host_exe("RUNDLL32.EXE"));
+        assert!(!is_generic_host_exe(r"C:\Program Files\PowerToys\PowerToys.exe"));
+        assert!(!is_generic_host_exe(r"C:\Tools\GHelper.exe"));
+    }
+
+    #[test]
+    fn upgrade_accepts_matching_tight_vs_padded() {
+        let tray = fill_circle_icon(16, 0, 30, 130, 240);
+        let exe = fill_circle_icon(128, 16, 30, 130, 240);
+        assert!(should_upgrade_to_hires(&tray, &exe));
+    }
+
+    #[test]
+    fn upgrade_rejects_badged_or_mismatched_icons() {
+        let mut tray_badged = fill_circle_icon(16, 0, 30, 130, 240);
+        // Add bright red notification badge in corner (6x6)
+        for y in 0..6u32 {
+            for x in 10..16u32 {
+                let o = ((y * 16 + x) * 4) as usize;
+                tray_badged.data_mut()[o] = 240;
+                tray_badged.data_mut()[o + 1] = 20;
+                tray_badged.data_mut()[o + 2] = 20;
+                tray_badged.data_mut()[o + 3] = 255;
+            }
+        }
+        let exe = fill_circle_icon(128, 16, 30, 130, 240);
+        assert!(!should_upgrade_to_hires(&tray_badged, &exe));
+
+        // Monochrome tray vs colorful exe
+        let mono_tray = fill_circle_icon(16, 0, 250, 250, 250);
+        assert!(!should_upgrade_to_hires(&mono_tray, &exe));
+
+        // Completely different shape (thin bar vs circle)
+        let mut bar_tray = Pixmap::new(16, 16).unwrap();
+        for y in 6..10u32 {
+            for x in 0..16u32 {
+                let o = ((y * 16 + x) * 4) as usize;
+                bar_tray.data_mut()[o] = 30;
+                bar_tray.data_mut()[o + 1] = 130;
+                bar_tray.data_mut()[o + 2] = 240;
+                bar_tray.data_mut()[o + 3] = 255;
+            }
+        }
+        assert!(!should_upgrade_to_hires(&bar_tray, &exe));
+    }
 }
