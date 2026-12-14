@@ -1,71 +1,126 @@
+<div align="center">
+
 # MacShell
 
-A clean-room, single-process macOS-style desktop shell for Windows 11 built in Rust with Win32, `tiny-skia`, and `fontdue`. MacShell hides the Windows taskbar without patching `explorer.exe` or installing kernel drivers, and includes a reversible PowerShell tweaks script.
+**A clean-room, single-process macOS-style desktop shell for Windows 11 — written in Rust on plain Win32.**
 
-## Features (M0–M4)
+[![Release](https://img.shields.io/github/v/release/ChrisZo11/MacShell?style=flat-square&color=0a84ff)](https://github.com/ChrisZo11/MacShell/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-11%20x64-0078d4?style=flat-square)](https://github.com/ChrisZo11/MacShell/releases/latest)
+[![Built with Rust](https://img.shields.io/badge/Rust-Win32%20%2B%20tiny--skia-orange?style=flat-square)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-- **Taskbar takeover & crash guard (M0):** Hides `Shell_TrayWnd` and secondary taskbars, registers AppBars so maximized windows fit cleanly between the menu bar and dock, and restores the taskbar automatically via panic hook, unhandled exception filter, console control handler, and an out-of-process watchdog (`--watchdog`).
-- **Dock (M1):** Pinned apps, running-app grouping (by AUMID / exe), divider, running indicator dots, cosine magnification at 60–144 Hz (`DwmFlush`), hover pills, click-to-focus/minimize, and right-click window/pin/quit menus.
-- **Menu bar & Apple menu (M2):** Top translucent bar with 2×2 logo, active app name, Wi-Fi, battery indicator, Control Center shortcut, Spotlight trigger, and formatted clock (`GetLocalTime`). Apple menu provides *About This PC* (CPU, DXGI GPUs, RAM, OS, model), *System Settings*, *App Store*, *Recent Items*, *Force Quit…*, *Sleep / Restart / Shut Down / Lock Screen / Log Out*, and config controls.
-- **Spotlight & Cmd+Tab switcher (M3):** Low-level keyboard hook thread for `Alt+Space` (configurable) Spotlight search (`shell:AppsFolder` index, `ms-settings:` pages, `meval` calculator, web search, launch history) and `Alt+Tab` / `Alt+\`` MRU app/window switcher with 150 ms quick-tap swap.
-- **Reversible tweaks script (M4):** `tweaks/tweaks.ps1` (`apply`, `undo`, `status`, `-DryRun`) with `%APPDATA%\MacShell\undo.json` manifest and a macOS-inspired PowerShell profile (`tweaks/profile.ps1`).
+No Electron, no Windhawk, no `explorer.exe` patching, no kernel drivers. One ~1.3 MB native executable.
 
-## Building
+[Download](#-install) • [Screenshots](#-screenshots) • [Features](#-features) • [Configuration](#-configuration) • [Build from Source](#-building-from-source)
 
-Using the GNU Rust toolchain installed on `D:\DevTools`:
+![MacShell Desktop](assets/hero.png)
 
-```powershell
-$env:RUSTUP_HOME='D:\DevTools\rustup'
-$env:CARGO_HOME='D:\DevTools\cargo'
-$env:Path='D:\DevTools\cargo\bin;' + $env:Path
+</div>
 
-cargo build --release --offline
-```
+---
 
-Binary output: `target\release\macshell.exe`.
+## 📦 Install
 
-## Running & Recovery
+Download the latest release from [**GitHub Releases**](https://github.com/ChrisZo11/MacShell/releases/latest):
 
-```powershell
-# Normal run
-.\target\release\macshell.exe
+### Option 1 — Windows Installer (`MacShell-Setup.exe`) *(Recommended)*
+1. Download **`MacShell-Setup.exe`** from the [latest release](https://github.com/ChrisZo11/MacShell/releases/latest).
+2. Run the installer — installs per-user (no admin UAC prompt needed), adds Start Menu shortcuts (including *Restore Windows Taskbar*), and optionally registers MacShell to start with Windows.
+3. Cleanly removes everything via Windows *Installed Apps* or the Start Menu uninstaller.
 
-# Demo modes (non-intrusive previews)
-.\target\release\macshell.exe --demo about
-.\target\release\macshell.exe --demo spotlight
-.\target\release\macshell.exe --demo switcher
+### Option 2 — Standalone Portable (`macshell.exe`)
+1. Download **`macshell.exe`** (~1.3 MB, zero runtime dependencies).
+2. Place it anywhere and double-click to launch. No installation required.
 
-# Emergency taskbar restore (if killed unexpectedly)
-.\target\release\macshell.exe --restore
-```
+> **Requirements:** Windows 11 (64-bit).
+> Because releases are currently unsigned, Windows SmartScreen may show *"Windows protected your PC"* on first launch — click **More info** → **Run anyway**.
 
-- **Emergency quit hotkey:** `Ctrl+Alt+Shift+Q` cleanly exits MacShell and restores the Windows taskbar.
-- **Coexistence with `yasb` / Windhawk:** If you already use `yasb` for a top status bar, set `"menuBar": { "enabled": false }` in `%APPDATA%\MacShell\config.json` so MacShell only manages the dock, Spotlight, and switcher.
-- **Optional autostart:** Create a shortcut to `target\release\macshell.exe` inside `shell:startup` (not created automatically).
+---
 
-## Configuration (`%APPDATA%\MacShell\config.json`)
+## 📸 Screenshots
 
-Created automatically on first run and hot-reloaded every 2 seconds:
+| Control Center & Status Flyouts | Spotlight Search (`Alt+Space`) |
+| :---: | :---: |
+| ![Control Center](assets/control-center.png) | ![Spotlight Search](assets/spotlight.png) |
+| **App Switcher (`Alt+Tab`)** | **About This PC** |
+| ![App Switcher](assets/switcher.png) | ![About This PC](assets/about.png) |
+
+---
+
+## ✨ Features
+
+- **Glass Dock** — Translucent clear-glass dock with smooth 60–144 Hz cosine magnification (`DwmFlush`), pinned apps and running app grouping (by AUMID / exe), running indicator dots, hover tooltips, drag-to-reorder, drag-out-to-unpin, click-to-focus/minimize, and right-click context menus.
+- **Menu Bar & App Menus** — Translucent top bar with logo menu (*About This PC*, *System Settings*, *App Store*, *Recent Items*, *Force Quit…*, *Sleep / Restart / Shut Down / Lock Screen / Log Out*, config reload/quit), active foreground app name with *File / Edit / View / Window / Help* shortcut menus, and formatted clock.
+- **Control Center & Interactive Flyouts** — Built-in Control Center (Wi-Fi & Bluetooth toggles, Dark Mode toggle, Windows Power Mode switcher, Display Brightness & Master Volume sliders, Now Playing media controls) plus dedicated flyouts for Wi-Fi networks, Bluetooth devices, Volume, Battery, Month Calendar, and a Windows System Tray proxy (`^`).
+- **Spotlight Search (`Alt+Space`)** — Low-level keyboard hook with instant fuzzy search over `shell:AppsFolder` apps and `ms-settings:` pages, built-in expression calculator (`meval`), web search fallback, and launch history.
+- **App Switcher (`Alt+Tab` / `Alt+\``)** — MRU app switcher and same-app window cycler with 150 ms quick-tap swap, `Shift+Tab` reverse navigation, `Q` to quit the selected app, and `Esc` to cancel.
+- **Safe Taskbar Takeover & Crash Guard** — Hides `Shell_TrayWnd` and secondary taskbars without modifying `explorer.exe`, registers top/bottom AppBars so maximized windows fit cleanly, and automatically restores the taskbar via panic hook, unhandled exception filter, console control handler, and out-of-process `--watchdog`.
+- **Optional Reversible Tweaks (`tweaks/tweaks.ps1`)** — Apply/undo Windows appearance tweaks (`apply`, `undo`, `status`, `-DryRun`) backed by `%APPDATA%\MacShell\undo.json`, plus a macOS-inspired PowerShell profile (`tweaks/profile.ps1`).
+
+---
+
+## ⌨️ Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt+Space` | Toggle Spotlight search *(configurable: `Alt+Space`, `Win+Space`, `Ctrl+Space`)* |
+| `Alt+Tab` / `Alt+Shift+Tab` | Open MRU App Switcher / cycle forward or backward |
+| `Alt+\`` | Cycle windows of the active application |
+| `Q` *(while Switcher is open)* | Quit the highlighted application |
+| `Esc` *(while Switcher is open)* | Cancel switcher without switching |
+| `Ctrl+Alt+Shift+Q` | **Emergency quit** — cleanly exits MacShell and restores the Windows taskbar |
+
+---
+
+## ⚙️ Configuration
+
+MacShell automatically creates `%APPDATA%\MacShell\config.json` on first run and hot-reloads changes every 2 seconds:
 
 | Field | Default | Description |
 |---|---|---|
 | `theme` | `"auto"` | `"auto"`, `"dark"`, or `"light"` |
-| `hideTaskbar` | `true` | Hide the Windows taskbar while running |
-| `winKey` | `"start"` | `"start"` (leave Windows key untouched) or `"spotlight"` |
-| `dock.iconSize` | `48` | Base dock tile size in dip |
-| `dock.magnify` | `1.75` | Cosine magnification factor (`1.0` disables) |
+| `hideTaskbar` | `true` | Hide the Windows taskbar while MacShell is running |
+| `winKey` | `"start"` | `"start"` (keep Start menu) or `"spotlight"` (bare Win key opens Spotlight) |
+| `dock.iconSize` | `56` | Base dock tile size in dip |
+| `dock.magnify` | `1.75` | Cosine magnification factor (`1.0` disables magnification) |
 | `dock.pinned` | `[...]` | Exe paths, `.lnk`, or `shell:AppsFolder\<AUMID>` entries |
 | `menuBar.enabled` | `true` | Enable/disable the top menu bar |
 | `menuBar.height` | `26` | Menu bar height in dip |
-| `menuBar.clockFormat` | `"ddd d MMM  HH:mm"` | Format tokens (`ddd`, `dddd`, `d`, `dd`, `MMM`, `MMMM`, `HH`, `H`, `hh`, `h`, `mm`, `ss`, `tt`) |
+| `menuBar.transparent` | `true` | Transparent menu bar overlay with text drop shadow |
+| `menuBar.clockFormat` | `"ddd d MMM  HH:mm"` | Tokens: `ddd`, `dddd`, `d`, `dd`, `MMM`, `MMMM`, `HH`, `H`, `hh`, `h`, `mm`, `ss`, `tt` |
+| `menuBar.showWifi` | `true` | Show Wi-Fi indicator & flyout in the menu bar |
+| `menuBar.showBattery` | `true` | Show battery percentage & flyout in the menu bar |
+| `menuBar.showAppTray` | `true` | Show the Windows system tray flyout (`^`) |
+| `menuBar.showVolume` | `false` | Show dedicated volume icon in the menu bar |
+| `menuBar.showBluetooth` | `false` | Show dedicated Bluetooth icon in the menu bar |
 | `spotlight.hotkey` | `"Alt+Space"` | `"Alt+Space"`, `"Win+Space"`, or `"Ctrl+Space"` |
 | `switcher.enabled` | `true` | Enable/disable the `Alt+Tab` switcher |
 
-*(Note: fields such as `dock.autoHide`, `dock.genie`, `dock.showRecents`, `dock.downloadsStack`, `dock.position`, `spotlight.useEverything`, `hotCorners`, and `quickLook` are preserved in `config.json` for upcoming M5+ milestones.)*
+### Coexistence with `yasb` / Windhawk
 
-## Tweaks Script (`tweaks\tweaks.ps1`)
+If you already run another top bar (such as `yasb`), set `"menuBar": { "enabled": false }` in `%APPDATA%\MacShell\config.json` so MacShell only manages the dock, Spotlight, and switcher.
 
-Compatible with both Windows PowerShell 5.1 and PowerShell 7+:
+---
+
+## 🛠️ CLI & Optional Tweaks
+
+```powershell
+# Normal run
+macshell.exe
+
+# Preview individual overlays without hiding the taskbar permanently
+macshell.exe --demo about
+macshell.exe --demo spotlight
+macshell.exe --demo switcher
+macshell.exe --demo controlcenter
+
+# Emergency taskbar restore (if force-killed)
+macshell.exe --restore
+```
+
+### Reversible Tweaks Script (`tweaks\tweaks.ps1`)
+
+Compatible with Windows PowerShell 5.1 and PowerShell 7+:
 
 ```powershell
 # Check current state
@@ -81,10 +136,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tweaks\tweaks.ps1 apply -The
 powershell -NoProfile -ExecutionPolicy Bypass -File tweaks\tweaks.ps1 undo -RestartExplorer
 ```
 
-Optional flags: `-RestorePoint` (admin), `-Theme leave|dark|light`, `-CursorsPath <dir>` (ful1e5 cursor scheme), `-Wallpaper <file>`, `-RestartExplorer`.
+Optional flags: `-RestorePoint` (admin), `-Theme leave|dark|light`, `-CursorsPath <dir>`, `-Wallpaper <file>`, `-RestartExplorer`.
 
-## Attribution
+---
+
+## 🔧 Building from Source
+
+Requires **Windows 11** and the [Rust toolchain](https://rustup.rs/):
+
+```powershell
+git clone https://github.com/ChrisZo11/MacShell.git
+cd MacShell
+cargo build --release
+```
+
+The standalone binary is produced at `target\release\macshell.exe`.
+
+To also build the Windows installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and compile `installer\macshell.iss`:
+
+```powershell
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\macshell.iss
+```
+
+---
+
+## 🛟 Troubleshooting & Uninstall
+
+- **Taskbar stays hidden after an unexpected kill:** Press `Ctrl+Alt+Shift+Q` or run `macshell.exe --restore` (or click *Restore Windows Taskbar* in the Start Menu if installed via `MacShell-Setup.exe`).
+- **Logs & state:** Runtime logs are written to `%APPDATA%\MacShell\macshell.log` and configuration lives in `%APPDATA%\MacShell\config.json`.
+- **Uninstall:** Close MacShell (taskbar is restored automatically). If installed via `MacShell-Setup.exe`, uninstall from *Settings → Apps → Installed apps* (or Start Menu). If using portable `macshell.exe`, simply delete `macshell.exe` and `%APPDATA%\MacShell`.
+
+---
+
+## 🙏 Attribution & License
 
 Clean-room implementation inspired by:
-- [MacDock](https://github.com/GodrezJr2/MacDock) (MIT) — native Rust Win32 + tiny-skia shell replacement architecture.
-- [WinMac](https://github.com/Asteski/WinMac) (MIT scripts) — Windows registry tweaks and macOS-style PowerShell aliases.
+- [**GodrezJr2/MacDock**](https://github.com/GodrezJr2/MacDock) (MIT) — native Rust Win32 + `tiny-skia` desktop shell architecture.
+- [**Asteski/WinMac**](https://github.com/Asteski/WinMac) (MIT scripts) — Windows registry tweaks and macOS-style PowerShell aliases.
+
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to MacShell will be documented in this file.
+
+## [0.1.0] - 2026-12-14
+
+### Added
+- **Taskbar takeover & crash guard:** Hides `Shell_TrayWnd` and secondary taskbars without patching `explorer.exe`, registers top/bottom AppBars, and automatically restores the Windows taskbar on exit or crash via panic hook, unhandled exception filter, console control handler, and out-of-process `--watchdog` + `--restore` recovery.
+- **Glass Dock:** Pinned apps and running app grouping by AUMID/executable, running indicator dots, smooth 60–144 Hz cosine magnification (`DwmFlush`), drag-to-reorder and drag-out-to-unpin, hover pill tooltips, click-to-focus/minimize, and right-click window/pin/quit context menus.
+- **Menu Bar & App Menus:** Translucent top bar with Apple-style system menu (*About This PC*, *System Settings*, *App Store*, *Recent Items*, *Force Quit…*, *Sleep / Restart / Shut Down / Lock Screen / Log Out*, config reload/quit), active foreground app name with *File / Edit / View / Window / Help* shortcut menus, and formatted clock (`GetLocalTime`).
+- **Control Center & Interactive Flyouts:** Dedicated flyouts for Control Center (Wi-Fi & Bluetooth toggles, Dark Mode toggle, Windows Power Mode switcher, Display Brightness & Master Volume sliders, Now Playing media controls), Wi-Fi networks, Bluetooth devices, Volume, Battery, Month Calendar, and Windows System Tray proxy (`^`).
+- **Spotlight Search (`Alt+Space`):** Low-level keyboard hook thread with fuzzy search over `shell:AppsFolder` apps and `ms-settings:` pages, built-in calculator (`meval`), web search fallback, and launch history.
+- **App Switcher (`Alt+Tab` / `Alt+\``):** MRU app and same-app window switcher with 150 ms quick-tap swap, `Shift+Tab` / arrow navigation, `Q` to quit selected app, and `Esc` to cancel.
+- **Optional Reversible Tweaks:** `tweaks/tweaks.ps1` (`apply`, `undo`, `status`, `-DryRun`) with `%APPDATA%\MacShell\undo.json` manifest and macOS-inspired PowerShell profile (`tweaks/profile.ps1`).
+- **Distribution:** Automated GitHub Actions CI and Release workflows producing standalone portable `macshell.exe` and per-user Windows installer `MacShell-Setup.exe`.

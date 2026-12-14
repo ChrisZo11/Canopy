@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Build Inno Setup installer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $refName = "${{ github.ref_name }}"
+          if ($refName -match '^v(.+)$') {
+            $ver = $Matches[1]
+          } else {
+            $ver = "0.1.0"
+          }
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+            }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after setup"
+          }
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          & $iscc "/DMyAppVersion=$ver" "installer\macshell.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Stage release artifacts and checksums
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item "target\release\macshell.exe" "dist\macshell.exe" -Force
+          if (-not (Test-Path "dist\macshell.exe")) { throw "Missing dist\macshell.exe" }
+          if (-not (Test-Path "dist\MacShell-Setup.exe")) { throw "Missing dist\MacShell-Setup.exe" }
+
+          $hashes = @("MacShell-Setup.exe", "macshell.exe") | ForEach-Object {
+            $h = (Get-FileHash -Path "dist\$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $_"
+          }
+          $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            Choose whichever format you prefer:
+
+            - **`MacShell-Setup.exe`** — 1-click Windows installer (per-user install, Start Menu shortcuts, optional launch at Windows startup, clean uninstaller).
+            - **`macshell.exe`** — Standalone portable executable (~1.3 MB, zero runtime dependencies — download and double-click).
+
+            > **Requirements:** Windows 11 (64-bit). Because releases are not yet Authenticode-signed, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** → **Run anyway**.
+
+            ### Emergency Recovery
+            If MacShell ever exits unexpectedly while the taskbar is hidden, press **`Ctrl+Alt+Shift+Q`** or run:
+            ```powershell
+            macshell.exe --restore
+            ```
+          files: |
+            dist/MacShell-Setup.exe
+            dist/macshell.exe
+            dist/SHA256SUMS.txt
