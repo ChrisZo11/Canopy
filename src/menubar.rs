@@ -20,20 +20,18 @@ use crate::theme::{self, Palette};
 use crate::tracker;
 use crate::tray;
 use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use tiny_skia::{Color, PathBuilder, Pixmap};
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::{ShellExecuteW, ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
+use windows::Win32::UI::Shell::{ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow, KillTimer,
     PostMessageW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenuEx, MA_NOACTIVATE,
-    MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -372,11 +370,11 @@ pub fn open_context_menu_from_core() {
         let _ = DestroyMenu(hmenu);
 
         match cmd.0 as usize {
-            CTX_TASKMGR => open_uri("taskmgr.exe"),
-            CTX_SOUND => open_uri("ms-settings:sound"),
-            CTX_WIFI => open_uri("ms-settings:network-wifi"),
-            CTX_BLUETOOTH => open_uri("ms-settings:bluetooth"),
-            CTX_SETTINGS => open_uri("ms-settings:"),
+            CTX_TASKMGR => crate::launcher::open("taskmgr.exe"),
+            CTX_SOUND => crate::launcher::open("ms-settings:sound"),
+            CTX_WIFI => crate::launcher::open("ms-settings:network-wifi"),
+            CTX_BLUETOOTH => crate::launcher::open("ms-settings:bluetooth"),
+            CTX_SETTINGS => crate::launcher::open("ms-settings:"),
             CTX_EDIT_CONFIG => tray::open_config_in_editor(),
             CTX_RELOAD_CONFIG => {
                 let _ = PostMessageW(core_hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
@@ -1150,20 +1148,6 @@ pub fn format_clock(st: &SYSTEMTIME, fmt: &str) -> String {
         }
     }
     out
-}
-
-fn open_uri(uri: &str) {
-    let wide: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
 }
 
 unsafe extern "system" fn menubar_wndproc(

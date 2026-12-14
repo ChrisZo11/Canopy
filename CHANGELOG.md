@@ -2,6 +2,14 @@
 
 All notable changes to MacShell will be documented in this file.
 
+## [0.1.1] - 2026-12-14
+
+### Changed & Fixed
+- **Async Explorer COM launcher (`src/launcher.rs`):** Moved app, URI, and file launching onto an async STA COM worker thread via Explorer `IShellDispatch2` with `ShellExecuteW` fallback, `impl AsRef<OsStr>` path handling, and unified `reveal_in_explorer`.
+- **Window activation & positioning (`src/activate.rs`, `src/appmenu.rs`):** Try direct `SetForegroundWindow` before dummy-key injection and `SetWindowPos` / `AttachThreadInput` fallback; added unified `activate::show`; hardened `appmenu::position_window` with `IsWindow`/`!IsHungAppWindow` guards and synchronous restore.
+- **Dock reliability & animations (`src/dock.rs`):** Fixed stuck magnification when dragging or canceling outside the dock, unified relayout/FLIP/cancel/config-commit pipelines and `ease_toward` animation steps, and simplified click-decision and menu-item logic.
+- **Taskbar & AppBar recovery (`src/taskbar.rs`, `src/main.rs`):** Preserved Dock and MenuBar AppBar registrations when toggling `hide_taskbar = false` at runtime, and switched taskbar hide/restore calls to non-blocking `ShowWindowAsync`.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

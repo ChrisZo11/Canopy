@@ -11,21 +11,17 @@ use crate::sysctrl::{self, BtDeviceKind, MediaAction, PowerMode, SystemSnapshot}
 use crate::systray::{self, TrayClickKind};
 use crate::theme::{self, Palette};
 use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WM_TIMER,
+    DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, WA_INACTIVE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -250,12 +246,9 @@ fn open_kind(
 
     if let Some(hwnd) = hwnd_opt {
         menubar::set_active_flyout(Some(kind));
+        activate::show(hwnd, !demo_no_activate);
         unsafe {
-            let _ = ShowWindow(hwnd, if demo_no_activate { SW_SHOWNA } else { SW_SHOW });
             let _ = SetTimer(hwnd, TIMER_FLYOUT_TICK, 1000, None);
-        }
-        if !demo_no_activate {
-            activate::activate(hwnd);
         }
     }
 }
@@ -2663,20 +2656,6 @@ fn draw_bt_kind_icon(
     });
 }
 
-fn open_uri(uri: &str) {
-    let wide: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
 fn apply_drag_at(mx: f32) {
     enum DragApply {
         Brightness(u8),
@@ -2832,7 +2811,7 @@ fn dispatch_action(action: HitAction) {
         }
         HitAction::OpenUri(uri) => {
             hide();
-            open_uri(uri);
+            crate::launcher::open(uri);
         }
     }
 }

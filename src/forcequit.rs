@@ -1,3 +1,4 @@
+use crate::activate;
 use crate::gfx::layered::{dip, primary_monitor_info};
 use crate::tracker;
 use std::cell::RefCell;
@@ -11,10 +12,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId, LoadCursorW,
-    MessageBoxW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDOK, MB_ICONWARNING, MB_OKCANCEL, SW_HIDE,
-    SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    MessageBoxW, RegisterClassExW, SendMessageW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, IDOK, MB_ICONWARNING, MB_OKCANCEL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 
 const IDC_LISTBOX: isize = 101;
@@ -47,10 +48,17 @@ pub fn show() {
     let hwnd = FORCE_QUIT.with(|fq| fq.borrow().as_ref().map(|s| s.hwnd));
     if let Some(h) = hwnd {
         unsafe {
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            let _ = SetForegroundWindow(h);
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
+        activate::show(h, true);
     }
 }
 

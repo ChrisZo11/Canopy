@@ -1,4 +1,3 @@
-use crate::activate;
 use crate::config::Config;
 use crate::msg::{
     INJECT_MAGIC, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT, WM_APP_SWITCHER_NEXT,
@@ -11,6 +10,7 @@ use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_OEM_3, VK_RCONTROL, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB,
 };
@@ -44,6 +44,40 @@ static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static ALT_MASKED: AtomicBool = AtomicBool::new(false);
 static WIN_MASKED: AtomicBool = AtomicBool::new(false);
 static WIN_BARE: AtomicBool = AtomicBool::new(false);
+
+/// Sends a harmless reserved virtual key (`0xE8`) tagged with `INJECT_MAGIC`
+/// so Windows masks Win/Alt menu activation or refreshes the caller's input lock.
+pub(crate) fn inject_dummy_key() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: INJECT_MAGIC,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECT_MAGIC,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
 
 pub fn install(core_hwnd: HWND, cfg: &Config) {
     CORE_HWND.store(core_hwnd.0 as isize, Ordering::SeqCst);
@@ -178,7 +212,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if !win_down() {
                 WIN_MASKED.store(false, Ordering::Relaxed);
                 if WIN_BARE.swap(false, Ordering::AcqRel) && WIN_KEY_SPOTLIGHT.load(Ordering::Relaxed) {
-                    activate::inject_dummy_key();
+                    inject_dummy_key();
                     post_core(WM_APP_TOGGLE_SPOTLIGHT);
                 }
             }
@@ -200,10 +234,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             };
             if spot_match {
                 if alt_down() && !ALT_MASKED.swap(true, Ordering::Relaxed) {
-                    activate::inject_dummy_key();
+                    inject_dummy_key();
                 }
                 if win_down() && !WIN_MASKED.swap(true, Ordering::Relaxed) {
-                    activate::inject_dummy_key();
+                    inject_dummy_key();
                 }
                 post_core(WM_APP_TOGGLE_SPOTLIGHT);
                 return LRESULT(1);
@@ -220,7 +254,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             && !win_down()
         {
             if !ALT_MASKED.swap(true, Ordering::Relaxed) {
-                activate::inject_dummy_key();
+                inject_dummy_key();
             }
             SWITCHER_ACTIVE.store(true, Ordering::Release);
             if shift_down() {
@@ -234,7 +268,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         // Alt+` same-app window cycle
         if vk == VK_OEM_3.0 && !fs && alt_down() && !ctrl_down() && !win_down() {
             if !ALT_MASKED.swap(true, Ordering::Relaxed) {
-                activate::inject_dummy_key();
+                inject_dummy_key();
             }
             post_core(WM_APP_SWITCHER_SAME_APP_NEXT);
             return LRESULT(1);

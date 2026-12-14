@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -22,10 +22,9 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_TIMER,
+    DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_TIMER,
 };
 
 const TIMER_CARET: usize = 30;
@@ -143,10 +142,9 @@ pub fn toggle() {
             }
         });
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetTimer(hwnd, TIMER_CARET, 530, None);
         }
-        activate::activate(hwnd);
+        activate::show(hwnd, true);
     }
 }
 
@@ -165,9 +163,7 @@ pub fn show_demo() {
         Some(s.win.hwnd)
     });
     if let Some(h) = hwnd {
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNA);
-        }
+        activate::show(h, false);
     }
 }
 
@@ -532,46 +528,21 @@ fn execute_selected(reveal_in_explorer: bool) {
         ResultKind::Application { parsing } => {
             appindex::record_launch(&res.title);
             if reveal_in_explorer && Path::new(&parsing).exists() {
-                let arg = format!("/select,\"{parsing}\"");
-                let wide: Vec<u16> = OsStr::new(&arg).encode_wide().chain(Some(0)).collect();
-                unsafe {
-                    ShellExecuteW(
-                        None,
-                        w!("open"),
-                        w!("explorer.exe"),
-                        PCWSTR(wide.as_ptr()),
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                }
+                crate::launcher::reveal_in_explorer(&parsing);
             } else {
                 appindex::launch_app(&parsing);
             }
         }
         ResultKind::Settings { uri } => {
             appindex::record_launch(&res.title);
-            open_shell(&uri);
+            crate::launcher::open(&uri);
         }
         ResultKind::Calculator { value } => {
             copy_to_clipboard(&value);
         }
         ResultKind::Web { url } => {
-            open_shell(&url);
+            crate::launcher::open(&url);
         }
-    }
-}
-
-fn open_shell(target: &str) {
-    let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
     }
 }
 

@@ -15,10 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_F1, VK_F11, VK_F5, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, IsZoomed, PostMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TrackPopupMenuEx, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx,
+    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE, WM_NULL,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,7 +177,7 @@ pub fn show(
             CMD_FILE_PRINT => send_combo(target_hwnd, &[VK_CONTROL], VIRTUAL_KEY(b'P' as u16)),
             CMD_FILE_CLOSE_TAB => send_combo(target_hwnd, &[VK_CONTROL], VIRTUAL_KEY(b'W' as u16)),
             CMD_FILE_CLOSE_WINDOW => {
-                if !target_hwnd.is_invalid() {
+                if is_valid_target(target_hwnd) {
                     let _ = PostMessageW(target_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
@@ -194,18 +194,18 @@ pub fn show(
             CMD_VIEW_RELOAD => send_combo(target_hwnd, &[], VK_F5),
             CMD_VIEW_FULLSCREEN => send_combo(target_hwnd, &[], VK_F11),
             CMD_WIN_MINIMIZE => {
-                if !target_hwnd.is_invalid() {
-                    let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
+                if is_valid_target(target_hwnd) {
+                    let _ = ShowWindowAsync(target_hwnd, SW_MINIMIZE);
                 }
             }
             CMD_WIN_MAXIMIZE => {
-                if !target_hwnd.is_invalid() {
+                if is_valid_target(target_hwnd) {
                     let sw = if IsZoomed(target_hwnd).as_bool() {
                         SW_RESTORE
                     } else {
                         SW_MAXIMIZE
                     };
-                    let _ = ShowWindow(target_hwnd, sw);
+                    let _ = ShowWindowAsync(target_hwnd, sw);
                 }
             }
             CMD_WIN_CENTER => position_window(target_hwnd, WinAlign::Center),
@@ -233,11 +233,15 @@ enum WinAlign {
     RightHalf,
 }
 
+fn is_valid_target(hwnd: HWND) -> bool {
+    !hwnd.is_invalid() && unsafe { IsWindow(hwnd).as_bool() }
+}
+
 unsafe fn position_window(target_hwnd: HWND, align: WinAlign) {
-    if target_hwnd.is_invalid() {
+    if !is_valid_target(target_hwnd) || IsHungAppWindow(target_hwnd).as_bool() {
         return;
     }
-    if IsZoomed(target_hwnd).as_bool() {
+    if IsIconic(target_hwnd).as_bool() || IsZoomed(target_hwnd).as_bool() {
         let _ = ShowWindow(target_hwnd, SW_RESTORE);
     }
     let hmon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
@@ -290,7 +294,7 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 }
 
 unsafe fn send_combo(target_hwnd: HWND, mods: &[VIRTUAL_KEY], key: VIRTUAL_KEY) {
-    if !target_hwnd.is_invalid() {
+    if is_valid_target(target_hwnd) {
         activate::activate(target_hwnd);
         thread::sleep(Duration::from_millis(35));
     }

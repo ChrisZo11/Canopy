@@ -2,15 +2,14 @@ use crate::config;
 use crate::msg::{TRAY_ICON_ID, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_TRAY};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION, MF_STRING, SW_SHOWNORMAL, TPM_LEFTALIGN,
+    SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION, MF_STRING, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
@@ -114,15 +113,5 @@ impl Drop for TrayIcon {
 
 pub fn open_config_in_editor() {
     let path = config::config_path();
-    let wide: Vec<u16> = OsStr::new(&path).encode_wide().chain(Some(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
+    crate::launcher::open(&path);
 }

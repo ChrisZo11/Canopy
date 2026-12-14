@@ -27,14 +27,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::{
-    IShellLinkW, ShellExecuteW, ShellLink, ABE_BOTTOM, ABN_FULLSCREENAPP, ABN_POSCHANGED,
+    IShellLinkW, ShellLink, ABE_BOTTOM, ABN_FULLSCREENAPP, ABN_POSCHANGED,
     SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
+    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow, IsIconic,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx, HWND_TOPMOST,
     MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
@@ -92,7 +92,7 @@ struct LayoutResult {
     divider_alpha: f32,
     pinned_origin_x: f32,
     pinned_divider_boundary_x: f32,
-    slots: Vec<Option<[f32; 4]>>, // [x, y, sz, opacity]
+    slots: Vec<Option<[f32; 3]>>, // [x, y, sz]
 }
 
 struct DockState {
@@ -120,7 +120,6 @@ struct DockState {
     needs_render: bool,
     suppress_next_rbuttonup: bool,
     lnk_cache: HashMap<String, String>,
-    hidden_for_fullscreen: bool,
 }
 
 thread_local! {
@@ -138,7 +137,39 @@ enum DockAction {
         screen_y: i32,
         item: DockItem,
     },
-    SaveConfig(Config),
+}
+
+#[derive(Default)]
+struct CancelOutcome {
+    hide_ghost: Option<HWND>,
+    release_capture: bool,
+    animate: bool,
+}
+
+fn finish_cancel_interaction(outcome: CancelOutcome, release_capture: bool, wake_clock: bool) {
+    if let Some(gh) = outcome.hide_ghost {
+        unsafe {
+            let _ = ShowWindow(gh, SW_HIDE);
+        }
+    }
+    if release_capture && outcome.release_capture {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+    if wake_clock && outcome.animate {
+        frameclock::set_animating(true);
+    }
+}
+
+fn commit_config_change(cfg: Config, update_appbar: bool) {
+    if let Err(e) = config::save(&cfg) {
+        log::warn!("Failed to save dock config: {e}");
+    }
+    crate::update_core_config(cfg);
+    if update_appbar {
+        update_appbar_pos();
+    }
 }
 
 pub fn init(cfg: &Config) -> Result<(), String> {
@@ -184,12 +215,9 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         needs_render: false,
         suppress_next_rbuttonup: false,
         lnk_cache: HashMap::new(),
-        hidden_for_fullscreen: false,
     };
 
-    state.rebuild_items();
-    state.recompute_geometry();
-    state.render();
+    let _ = state.relayout(None);
 
     DOCK.with(|d| {
         *d.borrow_mut() = Some(state);
@@ -242,20 +270,21 @@ pub fn update_appbar_pos() {
 }
 
 pub fn on_windows_changed() {
+    let mut animate = false;
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 if s.drag.is_some() {
                     return;
                 }
-                let (old_by_id, old_by_run) = s.capture_screen_positions();
-                s.rebuild_items();
-                s.recompute_geometry();
-                s.apply_flip_offsets(&old_by_id, &old_by_run);
-                s.render();
+                let prev = s.capture_screen_positions();
+                animate = s.relayout(Some(prev));
             }
         }
     });
+    if animate {
+        frameclock::set_animating(true);
+    }
 }
 
 pub fn on_theme_changed() {
@@ -273,42 +302,30 @@ pub fn on_theme_changed() {
 }
 
 pub fn apply_config(cfg: &Config) {
-    let mut hide_ghost: Option<HWND> = None;
-    let mut release_cap = false;
+    let mut outcome = CancelOutcome::default();
+    let mut animate = false;
 
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
-                if s.drag.is_some() || s.pressed.is_some() {
-                    hide_ghost = s.cancel_drag_state();
-                    release_cap = true;
-                }
+                outcome = s.cancel_drag_state();
                 s.cfg = cfg.clone();
                 s.palette = theme::current_palette(&cfg.theme);
-                s.rebuild_items();
-                s.recompute_geometry();
-                s.render();
+                animate = s.relayout(None);
             }
         }
     });
 
-    if let Some(gh) = hide_ghost {
-        unsafe {
-            let _ = ShowWindow(gh, SW_HIDE);
-        }
-    }
-    if release_cap {
-        unsafe {
-            let _ = ReleaseCapture();
-        }
+    finish_cancel_interaction(outcome, true, false);
+    if animate {
+        frameclock::set_animating(true);
     }
     update_appbar_pos();
 }
 
 pub fn on_frame() -> bool {
     let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-    let mut cancel_ghost: Option<HWND> = None;
-    let mut release_cap = false;
+    let mut outcome = CancelOutcome::default();
 
     let keep = DOCK.with(|d| {
         let Ok(mut guard) = d.try_borrow_mut() else {
@@ -320,9 +337,8 @@ pub fn on_frame() -> bool {
         if s.items.is_empty() {
             return false;
         }
-        if esc_down && (s.drag.is_some() || s.pressed.is_some()) {
-            cancel_ghost = s.cancel_drag_state();
-            release_cap = true;
+        if esc_down {
+            outcome = s.cancel_drag_state();
         }
         let still_animating = s.step_animation();
         let drag_active = s.drag.is_some();
@@ -335,17 +351,7 @@ pub fn on_frame() -> bool {
         still_animating || drag_active
     });
 
-    if let Some(gh) = cancel_ghost {
-        unsafe {
-            let _ = ShowWindow(gh, SW_HIDE);
-        }
-    }
-    if release_cap {
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-    }
-
+    finish_cancel_interaction(outcome, true, false);
     keep
 }
 
@@ -408,7 +414,7 @@ impl DockState {
         let layout = self.compute_slot_layout();
         let max_off = (self.mon_w.max(640)) as f32;
         for (i, item) in self.items.iter_mut().enumerate() {
-            let Some([sx, _, sz, _]) = layout.slots[i] else {
+            let Some([sx, _, sz]) = layout.slots[i] else {
                 continue;
             };
             let new_screen_cx = self.win_x as f32 + sx + sz * 0.5;
@@ -418,14 +424,42 @@ impl DockState {
                 .or_else(|| item.running.as_ref().and_then(|a| old_by_run.get(&a.key).copied()));
             if let Some(old_x) = old_cx {
                 let current_visual_cx = old_x;
-                item.offset_x = (current_visual_cx - new_screen_cx).clamp(-max_off, max_off);
+                let delta = (current_visual_cx - new_screen_cx).clamp(-max_off, max_off);
+                item.offset_x = if delta.abs() > 0.35 { delta } else { 0.0 };
             }
         }
     }
 
-    fn cancel_drag_state(&mut self) -> Option<HWND> {
+    fn cursor_in_bounds(&self) -> bool {
+        (0.0..self.win_w as f32).contains(&self.mouse_x)
+            && (0.0..self.win_h as f32).contains(&self.mouse_y)
+    }
+
+    fn relayout(
+        &mut self,
+        flip_from: Option<(HashMap<String, f32>, HashMap<String, f32>)>,
+    ) -> bool {
+        self.rebuild_items();
+        self.recompute_geometry();
+        if let Some((old_by_id, old_by_run)) = flip_from {
+            self.apply_flip_offsets(&old_by_id, &old_by_run);
+        }
+        self.update_targets();
+        self.render();
+        self.has_pending_animation()
+    }
+
+    fn cancel_drag_state(&mut self) -> CancelOutcome {
+        let had_interaction = self.drag.is_some() || self.pressed.is_some();
         self.pressed = None;
-        let ghost_hwnd = self.ghost.as_ref().map(|g| g.hwnd);
+        if !had_interaction {
+            return CancelOutcome::default();
+        }
+        self.mouse_inside = self.cursor_in_bounds();
+        self.tracking_leave = false;
+        if !self.mouse_inside {
+            self.hovered_idx = None;
+        }
         if let Some(drag) = self.drag.take() {
             let (mut old_by_id, mut old_by_run) = self.capture_screen_positions();
             let drop_cx = drag.cur_sx as f32 - drag.grab_offset_x;
@@ -435,11 +469,19 @@ impl DockState {
             }
             self.apply_flip_offsets(&old_by_id, &old_by_run);
             self.update_targets();
-            self.needs_render = true;
             self.render();
-            return ghost_hwnd;
+            return CancelOutcome {
+                hide_ghost: self.ghost.as_ref().map(|g| g.hwnd),
+                release_capture: true,
+                animate: self.has_pending_animation(),
+            };
         }
-        None
+        self.update_targets();
+        CancelOutcome {
+            hide_ghost: None,
+            release_capture: true,
+            animate: self.has_pending_animation(),
+        }
     }
 
     fn rebuild_items(&mut self) {
@@ -568,17 +610,7 @@ impl DockState {
             return 0.0;
         }
         let (icon, gap, pad_x, _, _, div_w, _) = self.base_metrics();
-        let mut w = pad_x * 2.0;
-        for (i, item) in self.items.iter().enumerate() {
-            if i > 0 {
-                w += gap;
-            }
-            if item.is_divider_before {
-                w += div_w + gap;
-            }
-            w += icon;
-        }
-        w
+        pad_x * 2.0 + item_run_width(&self.items, icon, gap, div_w, false)
     }
 
     fn recompute_geometry(&mut self) {
@@ -595,34 +627,29 @@ impl DockState {
         let win_w = win_w.min(mon_w);
         let win_h = ((self.cfg.dock.icon_size as f32 * mag + 80.0) * scale).ceil() as i32;
 
+        let old_win_x = self.win_x;
+        let old_win_y = self.win_y;
         self.win_w = win_w.max(1);
         self.win_h = win_h.max(1);
         self.win_x = mon_left + (mon_w - self.win_w) / 2;
         self.win_y = mon_top + mon_h - self.win_h;
+        if self.mouse_inside {
+            self.mouse_x += (old_win_x - self.win_x) as f32;
+            self.mouse_y += (old_win_y - self.win_y) as f32;
+            if !self.cursor_in_bounds() {
+                self.mouse_inside = false;
+                self.tracking_leave = false;
+                self.hovered_idx = None;
+            }
+        }
 
         // Compute unmagnified center X for each item inside window coords
         let (icon, gap, _, _, _, div_w, _) = self.base_metrics();
-        let mut pure_items_w = 0.0f32;
-        for (i, item) in self.items.iter().enumerate() {
-            if i > 0 {
-                pure_items_w += gap;
-            }
-            if item.is_divider_before {
-                pure_items_w += div_w + gap;
-            }
-            pure_items_w += icon;
-        }
-
-        let mut cursor = (self.win_w as f32 - pure_items_w) * 0.5;
-        for (i, item) in self.items.iter_mut().enumerate() {
-            if i > 0 {
-                cursor += gap;
-            }
-            if item.is_divider_before {
-                cursor += div_w + gap;
-            }
-            item.base_center_x = cursor + icon * 0.5;
-            cursor += icon;
+        let pure_items_w = item_run_width(&self.items, icon, gap, div_w, false);
+        let start_x = (self.win_w as f32 - pure_items_w) * 0.5;
+        let (_, placements) = layout_item_run(&self.items, start_x, icon, gap, div_w, false);
+        for (item, (x, sz)) in self.items.iter_mut().zip(placements) {
+            item.base_center_x = x + sz * 0.5;
         }
     }
 
@@ -630,7 +657,8 @@ impl DockState {
         let (icon, _, _, _, _, _, _) = self.base_metrics();
         let range = icon * 3.0;
         let mag = self.cfg.dock.magnify.max(1.0);
-        let allow_mag = self.drag.is_none() && self.mouse_inside && mag > 1.01;
+        let allow_mag =
+            self.drag.is_none() && self.mouse_inside && self.cursor_in_bounds() && mag > 1.01;
         for item in &mut self.items {
             if !allow_mag {
                 item.target_scale = 1.0;
@@ -646,33 +674,33 @@ impl DockState {
         }
     }
 
+    fn has_pending_animation(&self) -> bool {
+        self.drag.is_some()
+            || self
+                .items
+                .iter()
+                .any(|it| item_needs_animation(it.cur_scale, it.target_scale, it.offset_x))
+    }
+
     fn step_animation(&mut self) -> bool {
         self.update_targets();
         let mut moving = false;
         for item in &mut self.items {
-            let diff = item.target_scale - item.cur_scale;
-            if diff.abs() > 0.001 {
-                item.cur_scale += diff * 0.25;
+            let (item_moving, snapped) =
+                step_item_motion(&mut item.cur_scale, item.target_scale, &mut item.offset_x);
+            if item_moving {
                 moving = true;
-            } else {
-                item.cur_scale = item.target_scale;
             }
-            if item.offset_x.abs() > 0.35 {
-                item.offset_x *= 0.72;
-                moving = true;
-            } else {
-                item.offset_x = 0.0;
+            if snapped {
+                self.needs_render = true;
             }
         }
         if let Some(drag) = &mut self.drag {
             let target_gap = if drag.insert_slot.is_some() { 1.0 } else { 0.0 };
-            let gdiff = target_gap - drag.gap_factor;
-            if gdiff.abs() > 0.002 {
-                drag.gap_factor += gdiff * 0.28;
-                moving = true;
-            } else {
-                drag.gap_factor = target_gap;
-            }
+            let (gap_moving, gap_snapped) =
+                ease_toward(&mut drag.gap_factor, target_gap, 0.28, 0.002);
+            moving |= gap_moving;
+            self.needs_render |= gap_snapped;
         }
         moving
     }
@@ -720,11 +748,7 @@ impl DockState {
                 .map(|&idx| icon * self.items[idx].cur_scale)
                 .collect();
             let run_col_f = if dragged_is_running { 1.0 - gap_f } else { 0.0 };
-            let run_w = if dragged_is_running {
-                section_width(&run_widths, dragged_run_pos, icon, gap, run_col_f)
-            } else {
-                plain_section_width(&run_widths, gap)
-            };
+            let run_w = section_width(&run_widths, dragged_run_pos, icon, gap, run_col_f);
 
             let div_f = if rem_pinned.is_empty() && rem_running.is_empty() {
                 0.0
@@ -753,7 +777,7 @@ impl DockState {
             let mut cursor_x = bg_x + pad_x;
             let pin_positions = section_positions(cursor_x, &pin_widths, pin_slot, icon, gap, gap_f);
             for (&item_idx, &(sx, sz)) in rem_pinned.iter().zip(pin_positions.iter()) {
-                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz, 1.0]);
+                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz]);
             }
             cursor_x += pin_w;
 
@@ -765,13 +789,10 @@ impl DockState {
                 None
             };
 
-            let run_positions = if dragged_is_running {
-                section_positions(cursor_x, &run_widths, dragged_run_pos, icon, gap, run_col_f)
-            } else {
-                plain_section_positions(cursor_x, &run_widths, gap)
-            };
+            let run_positions =
+                section_positions(cursor_x, &run_widths, dragged_run_pos, icon, gap, run_col_f);
             for (&item_idx, &(sx, sz)) in rem_running.iter().zip(run_positions.iter()) {
-                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz, 1.0]);
+                slots[item_idx] = Some([sx, icon_baseline_y - sz, sz]);
             }
 
             // Jitter-free pinned origin & boundary computed as if the pinned gap is fully open
@@ -808,39 +829,18 @@ impl DockState {
         }
 
         // Normal (non-dragging) layout
-        let mut mag_items_w = 0.0f32;
-        for (i, item) in self.items.iter().enumerate() {
-            if i > 0 {
-                mag_items_w += gap;
-            }
-            if item.is_divider_before {
-                mag_items_w += div_w + gap;
-            }
-            mag_items_w += icon * item.cur_scale;
-        }
-
+        let mag_items_w = item_run_width(&self.items, icon, gap, div_w, true);
         let bg_w = mag_items_w + pad_x * 2.0;
         let bg_x = (ww - bg_w) * 0.5;
         let pinned_origin_x = bg_x + pad_x;
-        let mut cursor_x = pinned_origin_x;
-        let mut divider_x = None;
+        let (divider_x, placements) =
+            layout_item_run(&self.items, pinned_origin_x, icon, gap, div_w, true);
         let mut pinned_end_x = pinned_origin_x;
 
-        for (i, item) in self.items.iter().enumerate() {
-            if i > 0 {
-                cursor_x += gap;
-            }
-            if item.is_divider_before {
-                let dx = cursor_x + div_w * 0.5;
-                divider_x = Some(dx);
-                cursor_x += div_w + gap;
-            }
-            let sz = icon * item.cur_scale;
-            let iy = icon_baseline_y - sz;
-            slots[i] = Some([cursor_x, iy, sz, 1.0]);
-            cursor_x += sz;
-            if item.pinned_index.is_some() {
-                pinned_end_x = cursor_x;
+        for (i, (x, sz)) in placements.into_iter().enumerate() {
+            slots[i] = Some([x, icon_baseline_y - sz, sz]);
+            if self.items[i].pinned_index.is_some() {
+                pinned_end_x = x + sz;
             }
         }
 
@@ -910,7 +910,7 @@ impl DockState {
         let mut hovered_rect = [0.0f32; 4];
 
         for i in 0..self.items.len() {
-            let Some([slot_x, iy, sz, opacity]) = layout.slots[i] else {
+            let Some([slot_x, iy, sz]) = layout.slots[i] else {
                 self.items[i].hit_rect = [0.0; 4];
                 continue;
             };
@@ -934,7 +934,7 @@ impl DockState {
             let sx = sz / icon_pm.width() as f32;
             let sy = sz / icon_pm.height() as f32;
             let paint = PixmapPaint {
-                opacity,
+                opacity: 1.0,
                 blend_mode: tiny_skia::BlendMode::SourceOver,
                 quality: FilterQuality::Bicubic,
             };
@@ -1060,6 +1060,57 @@ impl DockState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RunningClickDecision {
+    MinimizeAll,
+    ActivateIndex(usize),
+    None,
+}
+
+fn decide_running_app_click(states: &[(bool, bool)]) -> RunningClickDecision {
+    if states.is_empty() {
+        return RunningClickDecision::None;
+    }
+    // Only minimize if a window of this app is foreground AND not already minimized.
+    // When the sole open window is minimized, Windows can keep GetForegroundWindow()
+    // pointing at that iconic HWND; clicking the dock icon must restore it.
+    if states.iter().any(|&(fg, min)| fg && !min) {
+        return RunningClickDecision::MinimizeAll;
+    }
+    if let Some(idx) = states.iter().position(|&(_, min)| !min) {
+        RunningClickDecision::ActivateIndex(idx)
+    } else {
+        RunningClickDecision::ActivateIndex(0)
+    }
+}
+
+fn item_needs_animation(cur_scale: f32, target_scale: f32, offset_x: f32) -> bool {
+    cur_scale != target_scale || offset_x != 0.0
+}
+
+fn ease_toward(val: &mut f32, target: f32, rate: f32, eps: f32) -> (bool, bool) {
+    let diff = target - *val;
+    if diff.abs() > eps {
+        *val += diff * rate;
+        (true, false)
+    } else if *val != target {
+        *val = target;
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+fn step_item_motion(
+    cur_scale: &mut f32,
+    target_scale: f32,
+    offset_x: &mut f32,
+) -> (bool, bool) {
+    let (m_scale, s_scale) = ease_toward(cur_scale, target_scale, 0.25, 0.001);
+    let (m_off, s_off) = ease_toward(offset_x, 0.0, 0.28, 0.35);
+    (m_scale || m_off, s_scale || s_off)
+}
+
 fn draw_pill_label(
     pixmap: &mut Pixmap,
     raw_text: &str,
@@ -1095,24 +1146,44 @@ fn draw_pill_label(
     );
 }
 
-fn plain_section_width(widths: &[f32], gap: f32) -> f32 {
-    if widths.is_empty() {
-        return 0.0;
+fn item_run_width(items: &[DockItem], icon: f32, gap: f32, div_w: f32, use_scale: bool) -> f32 {
+    let mut w = 0.0f32;
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            w += gap;
+        }
+        if item.is_divider_before {
+            w += div_w + gap;
+        }
+        w += if use_scale { icon * item.cur_scale } else { icon };
     }
-    widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * gap
+    w
 }
 
-fn plain_section_positions(start_x: f32, widths: &[f32], gap: f32) -> Vec<(f32, f32)> {
-    let mut out = Vec::with_capacity(widths.len());
-    let mut x = start_x;
-    for (i, &w) in widths.iter().enumerate() {
+fn layout_item_run(
+    items: &[DockItem],
+    start_x: f32,
+    icon: f32,
+    gap: f32,
+    div_w: f32,
+    use_scale: bool,
+) -> (Option<f32>, Vec<(f32, f32)>) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut cursor = start_x;
+    let mut divider_x = None;
+    for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            x += gap;
+            cursor += gap;
         }
-        out.push((x, w));
-        x += w;
+        if item.is_divider_before {
+            divider_x = Some(cursor + div_w * 0.5);
+            cursor += div_w + gap;
+        }
+        let sz = if use_scale { icon * item.cur_scale } else { icon };
+        out.push((cursor, sz));
+        cursor += sz;
     }
-    out
+    (divider_x, out)
 }
 
 fn section_width(widths: &[f32], slot: usize, gap_item_w: f32, gap: f32, f: f32) -> f32 {
@@ -1522,6 +1593,13 @@ unsafe extern "system" fn dock_wndproc(
 
                 if let Some(drag) = s.drag.take() {
                     s.pressed = None;
+                    s.mouse_x = mx;
+                    s.mouse_y = my;
+                    s.mouse_inside = s.cursor_in_bounds();
+                    s.tracking_leave = false;
+                    if !s.mouse_inside {
+                        s.hovered_idx = None;
+                    }
                     release_cap = true;
                     hide_ghost = s.ghost.as_ref().map(|g| g.hwnd);
 
@@ -1544,21 +1622,25 @@ unsafe extern "system" fn dock_wndproc(
                         drag.will_remove,
                     );
                     if changed {
-                        s.rebuild_items();
-                        s.recompute_geometry();
                         save_cfg = Some(s.cfg.clone());
                     }
-                    s.apply_flip_offsets(&old_by_id, &old_by_run);
-                    s.update_targets();
-                    s.needs_render = true;
-                    s.render();
-                    animate = true;
+                    animate = s.relayout(Some((old_by_id, old_by_run)));
                     return DockAction::None;
                 }
 
                 let Some(press) = s.pressed.take() else {
                     return DockAction::None;
                 };
+                s.mouse_x = mx;
+                s.mouse_y = my;
+                s.mouse_inside = s.cursor_in_bounds();
+                s.tracking_leave = false;
+                if !s.mouse_inside {
+                    s.hovered_idx = None;
+                    s.update_targets();
+                    s.render();
+                    animate = s.has_pending_animation();
+                }
                 release_cap = true;
 
                 let Some(idx) = s.hit_test(mx, my) else {
@@ -1569,12 +1651,25 @@ unsafe extern "system" fn dock_wndproc(
                     return DockAction::None;
                 }
                 if let Some(app) = &item.running {
-                    if app.windows.contains(&fg) {
-                        DockAction::MinimizeAll(app.windows.clone())
-                    } else if let Some(&top) = app.windows.first() {
-                        DockAction::Activate(top)
-                    } else {
-                        DockAction::None
+                    let states: Vec<(bool, bool)> = app
+                        .windows
+                        .iter()
+                        .map(|&w| (w == fg, IsIconic(w).as_bool()))
+                        .collect();
+                    match decide_running_app_click(&states) {
+                        RunningClickDecision::MinimizeAll => {
+                            let to_minimize: Vec<HWND> = app
+                                .windows
+                                .iter()
+                                .zip(states.iter())
+                                .filter_map(|(&w, &(_, min))| (!min).then_some(w))
+                                .collect();
+                            DockAction::MinimizeAll(to_minimize)
+                        }
+                        RunningClickDecision::ActivateIndex(i) => {
+                            DockAction::Activate(app.windows[i])
+                        }
+                        RunningClickDecision::None => DockAction::None,
                     }
                 } else if let Some(path) = &item.pinned_path {
                     DockAction::Launch(path.clone())
@@ -1593,19 +1688,15 @@ unsafe extern "system" fn dock_wndproc(
                 frameclock::set_animating(true);
             }
             if let Some(cfg) = save_cfg {
-                if let Err(e) = config::save(&cfg) {
-                    log::warn!("Failed to save dock config: {e}");
-                }
-                crate::update_core_config(cfg);
-                update_appbar_pos();
+                commit_config_change(cfg, true);
             }
 
             match action {
-                DockAction::Launch(path) => shell_open(&path),
+                DockAction::Launch(path) => crate::launcher::open(&path),
                 DockAction::Activate(target) => activate::activate(target),
                 DockAction::MinimizeAll(wins) => {
                     for w in wins {
-                        let _ = ShowWindow(w, SW_MINIMIZE);
+                        let _ = ShowWindowAsync(w, SW_MINIMIZE);
                     }
                 }
                 _ => {}
@@ -1613,26 +1704,20 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            let mut cancel_ghost: Option<HWND> = None;
-            let mut release_cap = false;
-            DOCK.with(|d| {
-                if let Ok(mut guard) = d.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        if s.drag.is_some() || s.pressed.is_some() {
-                            s.suppress_next_rbuttonup = true;
-                            cancel_ghost = s.cancel_drag_state();
-                            release_cap = true;
-                        }
-                    }
+            let outcome = DOCK.with(|d| {
+                let Ok(mut guard) = d.try_borrow_mut() else {
+                    return CancelOutcome::default();
+                };
+                let Some(s) = guard.as_mut() else {
+                    return CancelOutcome::default();
+                };
+                if s.drag.is_some() || s.pressed.is_some() {
+                    s.suppress_next_rbuttonup = true;
+                    return s.cancel_drag_state();
                 }
+                CancelOutcome::default()
             });
-            if let Some(gh) = cancel_ghost {
-                let _ = ShowWindow(gh, SW_HIDE);
-            }
-            if release_cap {
-                let _ = ReleaseCapture();
-                frameclock::set_animating(true);
-            }
+            finish_cancel_interaction(outcome, true, true);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -1673,20 +1758,16 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let mut cancel_ghost: Option<HWND> = None;
-            DOCK.with(|d| {
-                if let Ok(mut guard) = d.try_borrow_mut() {
-                    if let Some(s) = guard.as_mut() {
-                        if s.drag.is_some() || s.pressed.is_some() {
-                            cancel_ghost = s.cancel_drag_state();
-                        }
-                    }
-                }
+            let outcome = DOCK.with(|d| {
+                let Ok(mut guard) = d.try_borrow_mut() else {
+                    return CancelOutcome::default();
+                };
+                let Some(s) = guard.as_mut() else {
+                    return CancelOutcome::default();
+                };
+                s.cancel_drag_state()
             });
-            if let Some(gh) = cancel_ghost {
-                let _ = ShowWindow(gh, SW_HIDE);
-                frameclock::set_animating(true);
-            }
+            finish_cancel_interaction(outcome, false, true);
             LRESULT(0)
         }
         WM_APP_APPBAR => {
@@ -1695,13 +1776,6 @@ unsafe extern "system" fn dock_wndproc(
                 update_appbar_pos();
             } else if code == ABN_FULLSCREENAPP {
                 let is_fs = lparam.0 != 0;
-                DOCK.with(|d| {
-                    if let Ok(mut guard) = d.try_borrow_mut() {
-                        if let Some(s) = guard.as_mut() {
-                            s.hidden_for_fullscreen = is_fs;
-                        }
-                    }
-                });
                 let _ = ShowWindow(hwnd, if is_fs { SW_HIDE } else { SW_SHOWNA });
             }
             LRESULT(0)
@@ -1753,34 +1827,36 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
             w!("Keep in Dock")
         };
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PIN, pin_label);
-        if let Some(idx) = item.pinned_index {
-            if idx > 0 {
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
-            }
-            if idx + 1 < pinned_len {
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_RIGHT, w!("Move Right"));
-            }
-        }
-        if !app.exe.is_empty() {
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
-        }
-        let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
     } else {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN, w!("Open"));
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PIN, w!("Remove from Dock"));
-        if let Some(idx) = item.pinned_index {
-            if idx > 0 {
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
-            }
-            if idx + 1 < pinned_len {
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_RIGHT, w!("Move Right"));
-            }
+    }
+
+    if let Some(idx) = item.pinned_index {
+        if idx > 0 {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
         }
-        if let Some(p) = &item.pinned_path {
-            if Path::new(p).exists() {
-                let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
-            }
+        if idx + 1 < pinned_len {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_RIGHT, w!("Move Right"));
         }
+    }
+
+    let has_explorer_target = item
+        .running
+        .as_ref()
+        .is_some_and(|app| !app.exe.is_empty())
+        || item
+            .running
+            .is_none()
+            && item
+                .pinned_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).exists());
+    if has_explorer_target {
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
+    }
+    if item.running.is_some() {
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
     }
 
     let _ = SetForegroundWindow(hwnd);
@@ -1808,7 +1884,7 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     match id {
         CMD_OPEN => {
             if let Some(p) = &item.pinned_path {
-                shell_open(p);
+                crate::launcher::open(p);
             }
         }
         CMD_SHOW_EXPLORER => {
@@ -1819,16 +1895,7 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
                 .or(item.pinned_path.clone())
                 .unwrap_or_default();
             if !exe.is_empty() {
-                let arg = format!("/select,\"{exe}\"");
-                let arg_w: Vec<u16> = OsStr::new(&arg).encode_wide().chain(Some(0)).collect();
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    w!("explorer.exe"),
-                    PCWSTR(arg_w.as_ptr()),
-                    None,
-                    SW_SHOWNORMAL,
-                );
+                crate::launcher::reveal_in_explorer(&exe);
             }
         }
         CMD_QUIT => {
@@ -1844,14 +1911,14 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
             }
         }
         CMD_TOGGLE_PIN => {
-            let save_action = DOCK.with(|d| {
+            let (save_cfg, animate) = DOCK.with(|d| {
                 let Ok(mut guard) = d.try_borrow_mut() else {
-                    return DockAction::None;
+                    return (None, false);
                 };
                 let Some(s) = guard.as_mut() else {
-                    return DockAction::None;
+                    return (None, false);
                 };
-                let (old_by_id, old_by_run) = s.capture_screen_positions();
+                let prev = s.capture_screen_positions();
                 let mut changed = false;
                 if item.pinned_index.is_some() {
                     if let Some(pin_idx) = resolve_current_pinned_idx(
@@ -1862,90 +1929,68 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
                         s.cfg.dock.pinned.remove(pin_idx);
                         changed = true;
                     }
-                } else if let Some(app) = &item.running {
-                    let entry = app
-                        .aumid
-                        .as_ref()
-                        .map(|a| format!(r"shell:AppsFolder\{a}"))
-                        .unwrap_or_else(|| app.exe.clone());
-                    if !entry.is_empty() {
+                } else if let Some(entry) = item_pin_entry(&item) {
+                    if !s
+                        .cfg
+                        .dock
+                        .pinned
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&entry))
+                    {
                         s.cfg.dock.pinned.push(entry);
                         changed = true;
                     }
                 }
                 if !changed {
-                    return DockAction::None;
+                    return (None, false);
                 }
                 let new_cfg = s.cfg.clone();
-                s.rebuild_items();
-                s.recompute_geometry();
-                s.apply_flip_offsets(&old_by_id, &old_by_run);
-                s.render();
-                DockAction::SaveConfig(new_cfg)
+                let animate = s.relayout(Some(prev));
+                (Some(new_cfg), animate)
             });
 
-            if let DockAction::SaveConfig(cfg) = save_action {
+            if animate {
                 frameclock::set_animating(true);
-                if let Err(e) = config::save(&cfg) {
-                    log::warn!("Failed to save dock config: {e}");
-                }
-                crate::update_core_config(cfg);
-                update_appbar_pos();
+            }
+            if let Some(cfg) = save_cfg {
+                commit_config_change(cfg, true);
             }
         }
         CMD_MOVE_LEFT | CMD_MOVE_RIGHT => {
             let dir: isize = if id == CMD_MOVE_LEFT { -1 } else { 1 };
-            let save_action = DOCK.with(|d| {
+            let (save_cfg, animate) = DOCK.with(|d| {
                 let Ok(mut guard) = d.try_borrow_mut() else {
-                    return DockAction::None;
+                    return (None, false);
                 };
                 let Some(s) = guard.as_mut() else {
-                    return DockAction::None;
+                    return (None, false);
                 };
                 let Some(idx) = resolve_current_pinned_idx(
                     &s.cfg.dock.pinned,
                     item.pinned_index,
                     item.pinned_path.as_deref(),
                 ) else {
-                    return DockAction::None;
+                    return (None, false);
                 };
                 let next = idx as isize + dir;
                 if next < 0 || next as usize >= s.cfg.dock.pinned.len() {
-                    return DockAction::None;
+                    return (None, false);
                 }
-                let (old_by_id, old_by_run) = s.capture_screen_positions();
+                let prev = s.capture_screen_positions();
                 s.cfg.dock.pinned.swap(idx, next as usize);
                 let new_cfg = s.cfg.clone();
-                s.rebuild_items();
-                s.recompute_geometry();
-                s.apply_flip_offsets(&old_by_id, &old_by_run);
-                s.render();
-                DockAction::SaveConfig(new_cfg)
+                let animate = s.relayout(Some(prev));
+                (Some(new_cfg), animate)
             });
 
-            if let DockAction::SaveConfig(cfg) = save_action {
+            if animate {
                 frameclock::set_animating(true);
-                if let Err(e) = config::save(&cfg) {
-                    log::warn!("Failed to save dock config: {e}");
-                }
-                crate::update_core_config(cfg);
+            }
+            if let Some(cfg) = save_cfg {
+                commit_config_change(cfg, false);
             }
         }
         _ => {}
-    }
-}
-
-pub fn shell_open(path: &str) {
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        );
     }
 }
 
@@ -2073,5 +2118,87 @@ mod tests {
         assert_eq!(resolve_current_pinned_idx(&pinned, Some(1), Some("B")), Some(1));
         assert_eq!(resolve_current_pinned_idx(&pinned, Some(0), Some("c")), Some(2));
         assert_eq!(resolve_current_pinned_idx(&pinned, Some(0), Some("missing")), None);
+    }
+
+    #[test]
+    fn item_motion_decays_and_signals_final_settle_paint() {
+        let mut cur_scale = 1.0;
+        let mut offset_x = 41.0;
+        assert!(item_needs_animation(cur_scale, 1.0, offset_x));
+
+        let mut prev_offset = offset_x;
+        let mut saw_final_snap = false;
+        for _ in 0..64 {
+            let (moving, snapped) = step_item_motion(&mut cur_scale, 1.0, &mut offset_x);
+            assert!(offset_x >= 0.0 && offset_x <= prev_offset);
+            prev_offset = offset_x;
+            if !moving {
+                assert!(snapped);
+                assert_eq!(offset_x, 0.0);
+                saw_final_snap = true;
+                break;
+            }
+        }
+        assert!(saw_final_snap);
+        assert!(!item_needs_animation(cur_scale, 1.0, offset_x));
+        assert_eq!(step_item_motion(&mut cur_scale, 1.0, &mut offset_x), (false, false));
+
+        let mut scale = 1.0;
+        let mut zero_off = 0.0;
+        let target = 1.5;
+        assert!(item_needs_animation(scale, target, zero_off));
+
+        let mut prev_scale = scale;
+        let mut scale_snapped = false;
+        for _ in 0..64 {
+            let (moving, snapped) = step_item_motion(&mut scale, target, &mut zero_off);
+            assert!(scale >= prev_scale && scale <= target);
+            prev_scale = scale;
+            if !moving {
+                assert!(snapped);
+                assert_eq!(scale, target);
+                scale_snapped = true;
+                break;
+            }
+        }
+        assert!(scale_snapped);
+        assert!(!item_needs_animation(scale, target, zero_off));
+        assert_eq!(step_item_motion(&mut scale, target, &mut zero_off), (false, false));
+    }
+
+    #[test]
+    fn running_app_click_restores_minimized_foreground_window() {
+        // Single active non-minimized foreground window -> minimize
+        assert_eq!(
+            decide_running_app_click(&[(true, false)]),
+            RunningClickDecision::MinimizeAll
+        );
+
+        // Single minimized window still reported as foreground -> restore (bug case)
+        assert_eq!(
+            decide_running_app_click(&[(true, true)]),
+            RunningClickDecision::ActivateIndex(0)
+        );
+
+        // Single minimized non-foreground window -> restore
+        assert_eq!(
+            decide_running_app_click(&[(false, true)]),
+            RunningClickDecision::ActivateIndex(0)
+        );
+
+        // Multi-window app with all windows minimized and one still foreground -> restore first
+        assert_eq!(
+            decide_running_app_click(&[(true, true), (false, true)]),
+            RunningClickDecision::ActivateIndex(0)
+        );
+
+        // Multi-window app not foreground where first is minimized and second is visible -> activate visible
+        assert_eq!(
+            decide_running_app_click(&[(false, true), (false, false)]),
+            RunningClickDecision::ActivateIndex(1)
+        );
+
+        // Empty windows list -> None
+        assert_eq!(decide_running_app_click(&[]), RunningClickDecision::None);
     }
 }

@@ -4,22 +4,21 @@ use crate::tray;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::SystemTime;
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER,
 };
-use windows::Win32::System::Threading::{
-    CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
-};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, PostMessageW, SetForegroundWindow,
     TrackPopupMenuEx, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
 };
 
 const CMD_ABOUT: usize = 3001;
@@ -108,15 +107,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
         }
         if id >= CMD_RECENT_BASE && id < CMD_RECENT_BASE + recents.len() {
             let path = &recents[id - CMD_RECENT_BASE].1;
-            let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
+            crate::launcher::open(path);
             return;
         }
 
@@ -125,17 +116,10 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
                 let _ = PostMessageW(core_hwnd, WM_APP_SHOW_ABOUT, WPARAM(0), LPARAM(0));
             }
             CMD_SETTINGS => {
-                ShellExecuteW(None, w!("open"), w!("ms-settings:"), None, None, SW_SHOWNORMAL);
+                crate::launcher::open("ms-settings:");
             }
             CMD_STORE => {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    w!("ms-windows-store:"),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
+                crate::launcher::open("ms-windows-store:");
             }
             CMD_FORCE_QUIT => {
                 let _ = PostMessageW(core_hwnd, WM_APP_SHOW_FORCE_QUIT, WPARAM(0), LPARAM(0));
@@ -145,12 +129,12 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
             }
             CMD_RESTART => {
                 if confirm(menu_hwnd, w!("Are you sure you want to restart your PC?"), w!("Restart")) {
-                    run_shutdown("/r /t 0");
+                    run_shutdown(&["/r", "/t", "0"]);
                 }
             }
             CMD_SHUTDOWN => {
                 if confirm(menu_hwnd, w!("Are you sure you want to shut down your PC?"), w!("Shut Down")) {
-                    run_shutdown("/s /t 0");
+                    run_shutdown(&["/s", "/t", "0"]);
                 }
             }
             CMD_LOCK => {
@@ -177,30 +161,13 @@ unsafe fn confirm(parent: HWND, text: PCWSTR, title: PCWSTR) -> bool {
     MessageBoxW(parent, text, title, MB_OKCANCEL | MB_ICONQUESTION) == IDOK
 }
 
-unsafe fn run_shutdown(args: &str) {
-    let cmd = format!("shutdown.exe {args}");
-    let mut wide: Vec<u16> = OsStr::new(&cmd).encode_wide().chain(Some(0)).collect();
-    let si = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut pi = PROCESS_INFORMATION::default();
-    if CreateProcessW(
-        None,
-        PWSTR(wide.as_mut_ptr()),
-        None,
-        None,
-        false,
-        CREATE_NO_WINDOW,
-        None,
-        None,
-        &si,
-        &mut pi,
-    )
-    .is_ok()
+fn run_shutdown(args: &[&str]) {
+    if let Err(e) = Command::new("shutdown.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
     {
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
+        log::warn!("Failed to launch shutdown.exe: {e}");
     }
 }
 

@@ -18,7 +18,7 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, ShowWindow, SW_HIDE, SW_SHOW, SW_SHOWNA, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN,
+    DefWindowProcW, ShowWindow, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN,
 };
 
 struct SystemSpecs {
@@ -87,12 +87,7 @@ pub fn show(cfg: &Config, do_activate: bool) {
     });
 
     if let Some(h) = hwnd {
-        unsafe {
-            let _ = ShowWindow(h, if do_activate { SW_SHOW } else { SW_SHOWNA });
-        }
-        if do_activate {
-            activate::activate(h);
-        }
+        activate::show(h, do_activate);
     }
 }
 

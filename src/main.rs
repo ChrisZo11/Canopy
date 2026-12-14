@@ -13,6 +13,7 @@ mod forcequit;
 mod frameclock;
 mod gfx;
 mod hooks;
+mod launcher;
 mod logger;
 mod menubar;
 mod msg;
@@ -285,8 +286,6 @@ fn main() {
     taskbar::emergency_restore();
 
     unsafe {
-        let _ = KillTimer(core_hwnd, TIMER_TASKBAR_GUARD);
-        let _ = UnregisterHotKey(core_hwnd, HOTKEY_EMERGENCY_QUIT);
         if let Ok(h) = mutex_handle {
             let _ = windows::Win32::Foundation::CloseHandle(h);
         }
@@ -546,6 +545,10 @@ unsafe extern "system" fn core_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CONFIG_POLL);
+            let _ = KillTimer(hwnd, TIMER_TASKBAR_RESHOW);
+            let _ = KillTimer(hwnd, TIMER_TASKBAR_GUARD);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_QUIT);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -585,7 +588,7 @@ fn apply_new_config(new_cfg: Config) {
                     let _ = KillTimer(h, TIMER_TASKBAR_GUARD);
                 }
             }
-            taskbar::emergency_restore();
+            taskbar::restore_taskbar_only();
         }
         dock::apply_config(&cfg);
         hooks::apply_config(&cfg);
