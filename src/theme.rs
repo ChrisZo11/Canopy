@@ -6,6 +6,7 @@ use windows::Win32::System::Registry::{
     REG_VALUE_TYPE,
 };
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,

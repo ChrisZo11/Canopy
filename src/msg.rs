@@ -3,7 +3,6 @@ pub const WM_APP_BASE: u32 = 0x8000; // WM_APP
 pub const WM_APP_TRAY: u32 = WM_APP_BASE + 1;
 pub const WM_APP_APPBAR: u32 = WM_APP_BASE + 2;
 pub const WM_APP_FRAME: u32 = WM_APP_BASE + 3;
-pub const WM_APP_WINDOWS_CHANGED: u32 = WM_APP_BASE + 4;
 pub const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP_BASE + 5;
 pub const WM_APP_TOGGLE_SPOTLIGHT: u32 = WM_APP_BASE + 6;
 pub const WM_APP_SWITCHER_NEXT: u32 = WM_APP_BASE + 7;

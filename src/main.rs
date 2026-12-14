@@ -297,7 +297,6 @@ enum CoreAction {
     None,
     ShowTrayMenu,
     ApplyConfig(Config),
-    Quit,
 }
 
 unsafe extern "system" fn core_wndproc(

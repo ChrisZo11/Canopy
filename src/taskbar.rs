@@ -27,10 +27,6 @@ static APPBAR_HWNDS: [AtomicIsize; 4] = [
     AtomicIsize::new(0),
 ];
 
-pub fn set_hide_enabled(enabled: bool) {
-    HIDE_ENABLED.store(enabled, Ordering::Release);
-}
-
 pub fn is_hide_enabled() -> bool {
     HIDE_ENABLED.load(Ordering::Acquire)
 }

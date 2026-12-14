@@ -34,6 +34,7 @@ pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
     pixmap
 }
 
+#[allow(dead_code)]
 pub fn clear_cache() {
     ICON_CACHE.with(|c| c.borrow_mut().clear());
 }
