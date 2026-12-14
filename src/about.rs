@@ -314,9 +314,12 @@ fn gather_specs() -> SystemSpecs {
     };
 
     let nt_key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-    let prod = read_hklm_string(nt_key, w!("ProductName")).unwrap_or_else(|| "Windows".into());
+    let mut prod = read_hklm_string(nt_key, w!("ProductName")).unwrap_or_else(|| "Windows".into());
     let ver = read_hklm_string(nt_key, w!("DisplayVersion")).unwrap_or_default();
     let build = read_hklm_string(nt_key, w!("CurrentBuild")).unwrap_or_default();
+    if build.parse::<u32>().unwrap_or(0) >= 22000 && prod.starts_with("Windows 10") {
+        prod = prod.replacen("Windows 10", "Windows 11", 1);
+    }
     let os_line = match (ver.is_empty(), build.is_empty()) {
         (false, false) => format!("{prod} {ver} (Build {build})"),
         (true, false) => format!("{prod} (Build {build})"),

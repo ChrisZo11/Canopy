@@ -2,6 +2,7 @@
 
 mod about;
 mod activate;
+mod appindex;
 mod applemenu;
 mod config;
 mod crash;
@@ -9,10 +10,13 @@ mod dock;
 mod forcequit;
 mod frameclock;
 mod gfx;
+mod hooks;
 mod logger;
 mod menubar;
 mod msg;
 mod runtime;
+mod spotlight;
+mod switcher;
 mod taskbar;
 mod theme;
 mod tracker;
@@ -23,8 +27,10 @@ use crate::config::Config;
 use crate::msg::{
     HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_TASKBAR_GUARD,
     TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME,
-    WM_APP_OPEN_APPLE_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT,
-    WM_APP_SHOW_FORCE_QUIT, WM_APP_TRAY,
+    WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG,
+    WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
+    WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
+    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
 };
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
@@ -199,6 +205,14 @@ fn main() {
     if let Err(e) = menubar::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize menu bar: {e}");
     }
+    if let Err(e) = spotlight::init(&cfg, core_hwnd) {
+        log::error!("Failed to initialize spotlight: {e}");
+    }
+    if let Err(e) = switcher::init(&cfg) {
+        log::error!("Failed to initialize switcher: {e}");
+    }
+    appindex::start_index(core_hwnd);
+    hooks::install(core_hwnd, &cfg);
     if cfg.hide_taskbar {
         taskbar::rehide_only();
         unsafe {
@@ -223,6 +237,9 @@ fn main() {
 
     // Clean shutdown
     frameclock::stop();
+    hooks::uninstall();
+    spotlight::destroy();
+    switcher::destroy();
     menubar::destroy();
     dock::destroy();
     forcequit::destroy();
@@ -326,14 +343,20 @@ unsafe extern "system" fn core_wndproc(
                     tracker::rebuild();
                     dock::on_windows_changed();
                     forcequit::on_windows_changed();
+                    switcher::on_windows_changed();
                 }
                 TIMER_DEMO => {
                     let _ = KillTimer(hwnd, TIMER_DEMO);
-                    if DEMO_MODE.load(Ordering::Acquire) == 1 {
-                        let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
-                        if let Some(cfg) = cfg {
-                            about::show(&cfg, false);
+                    match DEMO_MODE.load(Ordering::Acquire) {
+                        1 => {
+                            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
+                            if let Some(cfg) = cfg {
+                                about::show(&cfg, false);
+                            }
                         }
+                        2 => spotlight::show_demo(),
+                        3 => switcher::show_demo(),
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -394,6 +417,39 @@ unsafe extern "system" fn core_wndproc(
             forcequit::show();
             LRESULT(0)
         }
+        WM_APP_TOGGLE_SPOTLIGHT => {
+            spotlight::toggle();
+            LRESULT(0)
+        }
+        WM_APP_INDEX_READY => {
+            appindex::on_index_ready();
+            spotlight::on_index_ready();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_NEXT => {
+            switcher::next();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_PREV => {
+            switcher::prev();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_COMMIT => {
+            switcher::commit();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_CANCEL => {
+            switcher::cancel();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_QUIT_SELECTED => {
+            switcher::quit_selected();
+            LRESULT(0)
+        }
+        WM_APP_SWITCHER_SAME_APP_NEXT => {
+            switcher::same_app_next();
+            LRESULT(0)
+        }
         WM_APP_FRAME => {
             frameclock::mark_consumed();
             let keep = dock::on_frame();
@@ -415,6 +471,7 @@ unsafe extern "system" fn core_wndproc(
                     let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
                     if let Some(cfg) = cfg {
                         about::on_theme_changed(&cfg);
+                        spotlight::on_theme_changed(&cfg);
                     }
                 }
             }
@@ -473,6 +530,8 @@ fn apply_new_config(new_cfg: Config) {
             taskbar::emergency_restore();
         }
         dock::apply_config(&cfg);
+        hooks::apply_config(&cfg);
+        spotlight::on_theme_changed(&cfg);
         if let Some(h) = core_hwnd {
             menubar::apply_config(&cfg, h);
         }
