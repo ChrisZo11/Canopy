@@ -4,21 +4,30 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use tiny_skia::{Color, Pixmap};
-use windows::core::PCWSTR;
+use std::path::Path;
+use std::sync::OnceLock;
+use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SIGDN_PARENTRELATIVEPARSING, SIIGBF, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 
 thread_local! {
     static ICON_CACHE: RefCell<HashMap<String, Pixmap>> = RefCell::new(HashMap::new());
     static EXE_ICON_CACHE: RefCell<HashMap<String, Option<Pixmap>>> = RefCell::new(HashMap::new());
 }
+
+static APPS_FOLDER_FAMILY_MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
     let key = parsing_path.to_ascii_lowercase();
@@ -33,6 +42,28 @@ pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
         c.borrow_mut().insert(key, pixmap.clone());
     });
     pixmap
+}
+
+/// Load a user-chosen custom icon image (`.png`, `.ico`, `.jpg`, `.webp`, `.bmp`, ...)
+/// with fallback to the app's default icon if the custom image cannot be loaded.
+pub fn get_custom_icon(
+    custom_image_path: &str,
+    fallback_parsing_path: &str,
+    fallback_name: &str,
+) -> Pixmap {
+    let key = format!("custom:{}", custom_image_path.to_ascii_lowercase());
+    if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return existing;
+    }
+
+    if let Some(pixmap) = load_custom_image(custom_image_path, 128) {
+        ICON_CACHE.with(|c| {
+            c.borrow_mut().insert(key, pixmap.clone());
+        });
+        return pixmap;
+    }
+
+    get_icon(fallback_parsing_path, fallback_name)
 }
 
 pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
@@ -50,10 +81,79 @@ pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
     pixmap
 }
 
-#[allow(dead_code)]
 pub fn clear_cache() {
     ICON_CACHE.with(|c| c.borrow_mut().clear());
     EXE_ICON_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Extract the MSIX/UWP `PackageFamilyName` (`<Name>_<PublisherId>`) from a path
+/// located inside `...\WindowsApps\<PackageFullName>\...`.
+pub fn windows_apps_package_family(path: &str) -> Option<String> {
+    let norm = path.replace('/', "\\");
+    let low = norm.to_ascii_lowercase();
+    let marker = "\\windowsapps\\";
+    let pos = low.find(marker)?;
+    let rest = &norm[pos + marker.len()..];
+    let pkg_full = rest.split('\\').next()?.trim();
+    if pkg_full.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = pkg_full.split('_').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let name = parts[0];
+    let publisher_id = parts[parts.len() - 1];
+    Some(format!("{name}_{publisher_id}"))
+}
+
+fn apps_folder_family_map() -> &'static HashMap<String, String> {
+    APPS_FOLDER_FAMILY_MAP.get_or_init(|| unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let mut map = HashMap::new();
+        if let Ok(folder) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None)
+        {
+            if let Ok(enum_items) =
+                folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
+            {
+                loop {
+                    let mut slot = [None];
+                    let mut fetched: u32 = 0;
+                    let hr = enum_items.Next(&mut slot, Some(&mut fetched));
+                    if let Some(item) = slot[0].take() {
+                        if let Ok(pwstr) = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) {
+                            let s = pwstr.to_string().ok();
+                            CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                            if let Some(aumid) = s {
+                                if let Some((family, _)) = aumid.split_once('!') {
+                                    map.entry(family.to_ascii_lowercase())
+                                        .or_insert_with(|| aumid.clone());
+                                }
+                            }
+                        }
+                    }
+                    if hr.is_err() || fetched == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if com_init {
+            CoUninitialize();
+        }
+        map
+    })
+}
+
+/// Resolve a `WindowsApps\<PackageFullName>\...` file path to its `shell:AppsFolder\<AUMID>` parsing name.
+pub fn windows_apps_aumid_for_path(path: &str) -> Option<String> {
+    let family = windows_apps_package_family(path)?;
+    let low = family.to_ascii_lowercase();
+    if let Some(aumid) = apps_folder_family_map().get(&low) {
+        return Some(format!(r"shell:AppsFolder\{aumid}"));
+    }
+    Some(format!(r"shell:AppsFolder\{family}!App"))
 }
 
 /// Exact 2D box/area-averaging resampler on premultiplied RGBA `Pixmap`s.
@@ -131,7 +231,100 @@ pub fn downsample_pixmap_area(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pi
     Some(dst)
 }
 
+fn fit_pixmap_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 || target == 0 {
+        return None;
+    }
+    if sw == target && sh == target {
+        return Some(src.clone());
+    }
+
+    let scale = (target as f32 / sw as f32).min(target as f32 / sh as f32);
+    let dw = ((sw as f32 * scale).round() as u32).clamp(1, target);
+    let dh = ((sh as f32 * scale).round() as u32).clamp(1, target);
+    let ox = ((target - dw) / 2) as i32;
+    let oy = ((target - dh) / 2) as i32;
+
+    let mut out = Pixmap::new(target, target)?;
+    if dw <= sw && dh <= sh {
+        let scaled = downsample_pixmap_area(src, dw, dh)?;
+        out.draw_pixmap(
+            ox,
+            oy,
+            scaled.as_ref(),
+            &PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Nearest,
+            },
+            Transform::identity(),
+            None,
+        );
+    } else {
+        out.draw_pixmap(
+            0,
+            0,
+            src.as_ref(),
+            &PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            },
+            Transform::from_scale(dw as f32 / sw as f32, dh as f32 / sh as f32)
+                .post_translate(ox as f32, oy as f32),
+            None,
+        );
+    }
+    Some(out)
+}
+
+fn load_custom_image(image_path: &str, size: u32) -> Option<Pixmap> {
+    if image_path.is_empty() {
+        return None;
+    }
+    let ext = Path::new(image_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "png" {
+        let pm = Pixmap::load_png(image_path).ok()?;
+        return fit_pixmap_square(&pm, size);
+    }
+    if ext == "ico" {
+        return load_shell_icon_with_flags(
+            image_path,
+            size as i32,
+            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+        );
+    }
+
+    let raw = load_shell_icon_with_flags(
+        image_path,
+        size as i32,
+        SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+    )
+    .or_else(|| load_shell_icon_with_flags(image_path, size as i32, SIIGBF_BIGGERSIZEOK))?;
+    fit_pixmap_square(&raw, size)
+}
+
 fn load_shell_icon(path: &str, size: i32) -> Option<Pixmap> {
+    if path.is_empty() {
+        return None;
+    }
+    let flags = SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
+    if let Some(apps_path) = windows_apps_aumid_for_path(path) {
+        if let Some(pm) = load_shell_icon_with_flags(&apps_path, size, flags) {
+            return Some(pm);
+        }
+    }
+    load_shell_icon_with_flags(path, size, flags)
+}
+
+fn load_shell_icon_with_flags(path: &str, size: i32, flags: SIIGBF) -> Option<Pixmap> {
     if path.is_empty() {
         return None;
     }
@@ -140,10 +333,7 @@ fn load_shell_icon(path: &str, size: i32) -> Option<Pixmap> {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
         let hbmp: HBITMAP = factory
-            .GetImage(
-                SIZE { cx: size, cy: size },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
+            .GetImage(SIZE { cx: size, cy: size }, flags)
             .ok()?;
 
         let mut bmp = BITMAP::default();
@@ -301,5 +491,44 @@ mod tests {
         }
         let dst = downsample_pixmap_area(&src, 1, 1).unwrap();
         assert_eq!(dst.data(), &[100, 0, 0, 100]);
+    }
+
+    #[test]
+    fn extracts_windows_apps_package_family() {
+        let p = r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.2647.101.0_x64__cv1g1gvanyjgm\WhatsApp.Root.exe";
+        assert_eq!(
+            windows_apps_package_family(p).as_deref(),
+            Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm")
+        );
+        assert_eq!(
+            windows_apps_package_family(r"C:\Program Files\WezTerm\wezterm-gui.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn fit_pixmap_square_centers_non_square_images() {
+        let mut landscape = Pixmap::new(8, 4).unwrap();
+        for px in landscape.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 200, 0, 255]);
+        }
+        let sq = fit_pixmap_square(&landscape, 4).unwrap();
+        assert_eq!(sq.width(), 4);
+        assert_eq!(sq.height(), 4);
+        // Top row should be transparent padding, middle rows opaque green
+        assert_eq!(&sq.data()[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&sq.data()[4 * 4..4 * 4 + 4], &[0, 200, 0, 255]);
+
+        let mut portrait = Pixmap::new(2, 4).unwrap();
+        for px in portrait.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[50, 100, 150, 255]);
+        }
+        let sq_up = fit_pixmap_square(&portrait, 8).unwrap();
+        assert_eq!(sq_up.width(), 8);
+        assert_eq!(sq_up.height(), 8);
+        // Leftmost column is transparent padding; center pixel is opaque
+        assert_eq!(&sq_up.data()[0..4], &[0, 0, 0, 0]);
+        let mid_off = ((4 * 8 + 4) * 4) as usize;
+        assert_eq!(sq_up.data()[mid_off + 3], 255);
     }
 }

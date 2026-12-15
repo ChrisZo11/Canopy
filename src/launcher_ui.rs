@@ -1,15 +1,18 @@
 use crate::config::{self, Config, DockConfig};
-use crate::gfx::icons::{downsample_pixmap_area, get_icon};
+use crate::gfx::icons::{
+    clear_cache, downsample_pixmap_area, get_custom_icon, get_icon, windows_apps_aumid_for_path,
+};
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{
     circle, draw_ssaa_4x, fill_path, rounded_rect, stroke_path, stroke_path_round,
 };
 use crate::gfx::text::{draw_text, fit_ellipsis, line_metrics, measure, FontKind};
 use crate::menubar;
-use crate::msg::{WM_APP_QUIT, WM_APP_RELOAD_CONFIG};
+use crate::msg::{WM_APP_CHECK_UPDATE, WM_APP_QUIT, WM_APP_RELOAD_CONFIG};
 use crate::startup;
 use crate::taskbar;
 use crate::theme::{self, Palette};
+use crate::updater::{self, UpdateStatus};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -130,6 +133,25 @@ pub fn open_or_focus_launcher() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe)
             .arg("--launcher")
+            .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
+            .spawn();
+    }
+}
+
+pub fn open_or_focus_launcher_for_update() {
+    if let Ok(hwnd) = unsafe { FindWindowW(LAUNCHER_CLASS, None) } {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = PostMessageW(hwnd, WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .args(["--launcher", "--check-update"])
             .creation_flags((CREATE_NO_WINDOW | DETACHED_PROCESS).0)
             .spawn();
     }
@@ -267,7 +289,7 @@ impl Tab {
             Tab::Dock => "Icon sizing, hover magnification, and pinned apps",
             Tab::MenuBar => "Top bar visibility, clock format, and status items",
             Tab::Shortcuts => "Spotlight trigger, Windows key behavior, and hotkeys",
-            Tab::System => "Taskbar recovery, config files, and reset",
+            Tab::System => "Software updates, taskbar recovery, config files, and reset",
         }
     }
 }
@@ -296,6 +318,8 @@ enum Action {
     MovePinUp(usize),
     MovePinDown(usize),
     RemovePin(usize),
+    SetPinIcon(usize),
+    ResetPinIcon(usize),
     ToggleMenuBarEnabled,
     ToggleMenuBarTransparent,
     SetClockFormat(usize),
@@ -312,6 +336,12 @@ enum Action {
     OpenDataFolder,
     OpenLogFile,
     ResetDefaults,
+    CheckForUpdates,
+    InstallUpdate,
+    OpenReleasePage,
+    ToggleAutoCheckUpdates,
+    ToggleAutoInstallUpdates,
+    JumpToUpdates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -476,6 +506,7 @@ struct LauncherState {
     toast_text: Option<(String, bool)>,
     toast_until: Option<Instant>,
     confirm_reset_until: Option<Instant>,
+    update_status: UpdateStatus,
 }
 
 thread_local! {
@@ -487,6 +518,14 @@ thread_local! {
 // ---------------------------------------------------------------------------
 
 pub fn run() {
+    run_with_options(false);
+}
+
+pub fn run_check_update() {
+    run_with_options(true);
+}
+
+fn run_with_options(open_updates_tab: bool) {
     crate::init_logging();
     log::info!("Canopy Launcher starting");
 
@@ -501,6 +540,15 @@ pub fn run() {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         log::info!("Launcher already open; focusing existing window");
         let _ = focus_existing_launcher();
+        if open_updates_tab {
+            if let Ok(hwnd) = unsafe { FindWindowW(LAUNCHER_CLASS, None) } {
+                if !hwnd.is_invalid() {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_CHECK_UPDATE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
         unsafe { CoUninitialize() };
         return;
     }
@@ -548,6 +596,9 @@ pub fn run() {
     let win_y = mt + (mh - win_h) / 2;
 
     let hwnd = win.hwnd;
+    let cfg = config::load_or_create();
+    let auto_check_updates = cfg.updates.auto_check;
+    let auto_install_updates = cfg.updates.auto_install;
     let mut state = LauncherState {
         win,
         scale,
@@ -558,11 +609,11 @@ pub fn run() {
         card_w_dip,
         card_h_dip,
         pad_px,
-        cfg: config::load_or_create(),
+        cfg,
         run_on_startup: startup::is_enabled(),
         shell_running: is_shell_running(),
         restart_pending_until: None,
-        tab: Tab::General,
+        tab: if open_updates_tab { Tab::System } else { Tab::General },
         scroll_y: 0.0,
         max_scroll: 0.0,
         hits: Vec::new(),
@@ -576,12 +627,19 @@ pub fn run() {
         toast_text: None,
         toast_until: None,
         confirm_reset_until: None,
+        update_status: updater::current_status(),
     };
     state.render();
 
     LAUNCHER.with(|l| {
         *l.borrow_mut() = Some(state);
     });
+
+    if open_updates_tab {
+        updater::check_now(true, false, true, Some(hwnd.0 as isize));
+    } else if auto_check_updates {
+        updater::check_now(false, auto_install_updates, true, Some(hwnd.0 as isize));
+    }
 
     unsafe {
         let _ = SetTimer(hwnd, TIMER_STATUS, 400, None);
@@ -729,7 +787,8 @@ impl LauncherState {
                 self.dragging_slider = Some((kind, x0, x1));
             }
             Action::AddPinnedApp => {
-                if let Some(path) = pick_app_file(self.win.hwnd) {
+                if let Some(raw_path) = pick_app_file(self.win.hwnd) {
+                    let path = windows_apps_aumid_for_path(&raw_path).unwrap_or(raw_path);
                     let already = self
                         .cfg
                         .dock
@@ -762,8 +821,34 @@ impl LauncherState {
             }
             Action::RemovePin(idx) => {
                 if idx < self.cfg.dock.pinned.len() {
-                    self.cfg.dock.pinned.remove(idx);
+                    let removed = self.cfg.dock.pinned.remove(idx);
+                    if !self
+                        .cfg
+                        .dock
+                        .pinned
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&removed))
+                    {
+                        self.cfg.dock.clear_custom_icon(&removed);
+                    }
                     self.save_and_apply("App unpinned");
+                }
+            }
+            Action::SetPinIcon(idx) => {
+                if let Some(entry) = self.cfg.dock.pinned.get(idx).cloned() {
+                    if let Some(img_path) = pick_icon_file(self.win.hwnd) {
+                        self.cfg.dock.set_custom_icon(&entry, img_path);
+                        clear_cache();
+                        self.save_and_apply("Custom icon updated");
+                    }
+                }
+            }
+            Action::ResetPinIcon(idx) => {
+                if let Some(entry) = self.cfg.dock.pinned.get(idx).cloned() {
+                    if self.cfg.dock.clear_custom_icon(&entry) {
+                        clear_cache();
+                        self.save_and_apply("Default icon restored");
+                    }
                 }
             }
             Action::ToggleMenuBarEnabled => {
@@ -861,6 +946,34 @@ impl LauncherState {
                     self.save_and_apply("Reset to defaults");
                 }
             }
+            Action::CheckForUpdates => {
+                updater::check_now(true, false, true, Some(self.win.hwnd.0 as isize));
+                self.update_status = updater::current_status();
+            }
+            Action::InstallUpdate => {
+                updater::start_install(true, Some(self.win.hwnd.0 as isize));
+                self.update_status = updater::current_status();
+            }
+            Action::OpenReleasePage => {
+                let url = match &self.update_status {
+                    UpdateStatus::Available(rel) => rel.html_url.as_str(),
+                    _ => updater::RELEASES_PAGE_URL,
+                };
+                crate::launcher::open(url);
+            }
+            Action::ToggleAutoCheckUpdates => {
+                self.cfg.updates.auto_check = !self.cfg.updates.auto_check;
+                self.save_and_apply("Update settings saved");
+            }
+            Action::ToggleAutoInstallUpdates => {
+                self.cfg.updates.auto_install = !self.cfg.updates.auto_install;
+                self.save_and_apply("Update settings saved");
+            }
+            Action::JumpToUpdates => {
+                self.tab = Tab::System;
+                self.scroll_y = 0.0;
+                self.confirm_reset_until = None;
+            }
         }
         self.render();
     }
@@ -921,6 +1034,19 @@ impl LauncherState {
             dirty = true;
         }
 
+        let st_now = updater::current_status();
+        if st_now != self.update_status {
+            self.update_status = st_now;
+            dirty = true;
+        }
+
+        if updater::should_exit_after_update() {
+            unsafe {
+                let _ = DestroyWindow(self.win.hwnd);
+            }
+            return;
+        }
+
         if dirty {
             self.render();
         }
@@ -928,10 +1054,10 @@ impl LauncherState {
 }
 
 fn pick_app_file(parent: HWND) -> Option<String> {
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let filters = [
+    pick_file_with_filters(
+        parent,
+        w!("Pin Application to Canopy Dock"),
+        &[
             COMDLG_FILTERSPEC {
                 pszName: w!("Applications & Shortcuts (*.exe;*.lnk)"),
                 pszSpec: w!("*.exe;*.lnk"),
@@ -940,9 +1066,37 @@ fn pick_app_file(parent: HWND) -> Option<String> {
                 pszName: w!("All Files (*.*)"),
                 pszSpec: w!("*.*"),
             },
-        ];
-        let _ = dialog.SetFileTypes(&filters);
-        let _ = dialog.SetTitle(w!("Pin Application to Canopy Dock"));
+        ],
+    )
+}
+
+fn pick_icon_file(parent: HWND) -> Option<String> {
+    pick_file_with_filters(
+        parent,
+        w!("Choose Custom App Icon"),
+        &[
+            COMDLG_FILTERSPEC {
+                pszName: w!("Images & Icons (*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp)"),
+                pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Files (*.*)"),
+                pszSpec: w!("*.*"),
+            },
+        ],
+    )
+}
+
+fn pick_file_with_filters(
+    parent: HWND,
+    title: PCWSTR,
+    filters: &[COMDLG_FILTERSPEC],
+) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let _ = dialog.SetFileTypes(filters);
+        let _ = dialog.SetTitle(title);
         if dialog.Show(parent).is_err() {
             return None;
         }
@@ -1200,15 +1354,56 @@ impl LauncherState {
             c.text,
         );
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
+        let ver_x = logo_x + logo_sz + 10.0 * s;
+        let ver_y = logo_y + 20.5 * s;
         draw_text(
             pm,
             ver,
-            logo_x + logo_sz + 10.0 * s,
-            logo_y + 20.5 * s,
+            ver_x,
+            ver_y,
             11.0 * s,
             FontKind::Regular,
             c.text_dim,
         );
+        if matches!(
+            self.update_status,
+            UpdateStatus::Available(_)
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+                | UpdateStatus::Installing { .. }
+                | UpdateStatus::Restarting { .. }
+        ) {
+            let (vw, _) = measure(ver, 11.0 * s, FontKind::Regular);
+            let pill_x = ver_x + vw + 7.0 * s;
+            let pill_y = ver_y - 1.5 * s;
+            let pill_w = 50.0 * s;
+            let pill_h = 16.0 * s;
+            let st_upd = self.push_hit(
+                pill_x,
+                pill_y,
+                pill_x + pill_w,
+                pill_y + pill_h,
+                Action::JumpToUpdates,
+            );
+            draw_pill_button(
+                pm,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                pill_h * 0.5,
+                "Update",
+                9.5 * s,
+                if st_upd.pressed {
+                    c.pressed
+                } else if st_upd.hovered {
+                    c.accent
+                } else {
+                    c.accent_soft
+                },
+                if st_upd.hovered { Color::WHITE } else { c.accent },
+            );
+        }
 
         // Status & Power Card inside sidebar (concentric: outer r=14 = inner r=6 + padding=8)
         let card_x = x0 + 14.0 * s;
@@ -1536,6 +1731,9 @@ impl LauncherState {
 
     fn draw_tab_general(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = ctx.s;
+        if let Some(banner_h) = self.draw_general_update_banner(ctx, x, y, w) {
+            y += banner_h + 14.0 * s;
+        }
         let card_h = 74.0 * s;
         ctx.draw_card(x, y, w, card_h);
         let sy = y - ctx.scroll_y;
@@ -1920,11 +2118,23 @@ impl LauncherState {
                 let sy = ry - ctx.scroll_y;
                 let label = friendly_pin_label(entry);
                 let subtitle = friendly_pin_subtitle(entry);
+                let custom_icon = self.cfg.dock.custom_icon_for(entry).map(str::to_string);
 
-                // Real cached app icon + pure black/white 1px inset outline
+                // Real cached (or customized) app icon + clickable icon picker hit target
                 let ix = x + 14.0 * s;
                 let iy = sy + (pin_row_h - icon_px as f32) * 0.5;
-                let icon_src = get_icon(entry, &label);
+                let st_icon = ctx.push_hit(
+                    ix,
+                    iy,
+                    ix + icon_px as f32,
+                    iy + icon_px as f32,
+                    Action::SetPinIcon(i),
+                );
+                let icon_src = if let Some(ref c) = custom_icon {
+                    get_custom_icon(c, entry, &label)
+                } else {
+                    get_icon(entry, &label)
+                };
                 if let Some(scaled_icon) = downsample_pixmap_area(&icon_src, icon_px, icon_px) {
                     blit_pixmap_alpha(ctx.pm, &scaled_icon, ix.round() as i32, iy.round() as i32);
                 }
@@ -1935,11 +2145,26 @@ impl LauncherState {
                     icon_px as f32 - 1.0 * s,
                     6.0 * s,
                 ) {
-                    stroke_path(ctx.pm, &ir, ctx.c.img_outline, 1.0 * s);
+                    let outline = if st_icon.hovered || st_icon.pressed {
+                        ctx.c.accent
+                    } else {
+                        ctx.c.img_outline
+                    };
+                    stroke_path(ctx.pm, &ir, outline, 1.0 * s);
                 }
 
+                // 4x-SSAA vector action buttons: [Reset Icon], Custom Icon, Up, Down, Remove
+                let bsz = 24.0 * s;
+                let by = sy + (pin_row_h - bsz) * 0.5;
+                let rx_del = x + w - 12.0 * s - bsz;
+                let rx_dn = rx_del - 6.0 * s - bsz;
+                let rx_up = rx_dn - 6.0 * s - bsz;
+                let rx_img = rx_up - 6.0 * s - bsz;
+                let rx_rst = rx_img - 6.0 * s - bsz;
+                let leftmost_btn_x = if custom_icon.is_some() { rx_rst } else { rx_img };
+
                 let text_x = ix + icon_px as f32 + 12.0 * s;
-                let text_max_w = w - (text_x - x) - 104.0 * s;
+                let text_max_w = (leftmost_btn_x - text_x - 10.0 * s).max(40.0 * s);
                 let fitted_name = fit_ellipsis(&label, 13.0 * s, FontKind::Medium, text_max_w);
                 let fitted_sub = fit_ellipsis(&subtitle, 11.0 * s, FontKind::Regular, text_max_w);
                 draw_text(
@@ -1961,12 +2186,58 @@ impl LauncherState {
                     ctx.c.text_dim,
                 );
 
-                // 4x-SSAA vector action buttons: Up, Down, Remove
-                let bsz = 24.0 * s;
-                let by = sy + (pin_row_h - bsz) * 0.5;
-                let rx_del = x + w - 12.0 * s - bsz;
-                let rx_dn = rx_del - 6.0 * s - bsz;
-                let rx_up = rx_dn - 6.0 * s - bsz;
+                if custom_icon.is_some() {
+                    let st_rst = ctx.push_hit(
+                        rx_rst,
+                        by,
+                        rx_rst + bsz,
+                        by + bsz,
+                        Action::ResetPinIcon(i),
+                    );
+                    draw_icon_only_button(
+                        ctx.pm,
+                        rx_rst,
+                        by,
+                        bsz,
+                        6.0 * s,
+                        if st_rst.pressed {
+                            ctx.c.pressed
+                        } else if st_rst.hovered {
+                            ctx.c.pill_hover
+                        } else {
+                            ctx.c.pill_bg
+                        },
+                        ctx.c.text,
+                        s,
+                        ActionIcon::Restart,
+                    );
+                }
+
+                let st_img =
+                    ctx.push_hit(rx_img, by, rx_img + bsz, by + bsz, Action::SetPinIcon(i));
+                draw_icon_only_button(
+                    ctx.pm,
+                    rx_img,
+                    by,
+                    bsz,
+                    6.0 * s,
+                    if st_img.pressed {
+                        ctx.c.pressed
+                    } else if st_img.hovered {
+                        ctx.c.pill_hover
+                    } else if custom_icon.is_some() {
+                        ctx.c.accent
+                    } else {
+                        ctx.c.pill_bg
+                    },
+                    if custom_icon.is_some() && !st_img.hovered && !st_img.pressed {
+                        Color::WHITE
+                    } else {
+                        ctx.c.text
+                    },
+                    s,
+                    ActionIcon::Image,
+                );
 
                 if i > 0 {
                     let st = ctx.push_hit(rx_up, by, rx_up + bsz, by + bsz, Action::MovePinUp(i));
@@ -2284,6 +2555,41 @@ impl LauncherState {
 
     fn draw_tab_system(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = ctx.s;
+        ctx.section_label(x, y, "Software Update");
+        y += 22.0 * s;
+        let upd_status_h = if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            82.0 * s
+        } else {
+            68.0 * s
+        };
+        let tog_h = 54.0 * s;
+        let upd_card_h = upd_status_h + tog_h * 2.0;
+        ctx.draw_card(x, y, w, upd_card_h);
+        self.draw_software_update_row(ctx, x, y, w, upd_status_h);
+        ctx.draw_divider(x + 16.0 * s, y + upd_status_h, w - 32.0 * s);
+        ctx.draw_toggle_row(
+            x,
+            y + upd_status_h,
+            w,
+            tog_h,
+            "Check for Updates Automatically",
+            "Periodically look for new Canopy releases on GitHub",
+            self.cfg.updates.auto_check,
+            Action::ToggleAutoCheckUpdates,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + upd_status_h + tog_h, w - 32.0 * s);
+        ctx.draw_toggle_row(
+            x,
+            y + upd_status_h + tog_h,
+            w,
+            tog_h,
+            "Install Updates Automatically",
+            "Download and apply verified updates in the background",
+            self.cfg.updates.auto_install,
+            Action::ToggleAutoInstallUpdates,
+        );
+        y += upd_card_h + 18.0 * s;
+
         ctx.section_label(x, y, "Emergency Recovery");
         y += 22.0 * s;
         let rec_h = 64.0 * s;
@@ -2481,6 +2787,383 @@ impl LauncherState {
         );
         y += rst_h;
         y
+    }
+
+    fn draw_general_update_banner(
+        &self,
+        ctx: &mut ContentCtx<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> Option<f32> {
+        let s = ctx.s;
+        let (title, sub, progress_frac, can_install, pill_label) = match &self.update_status {
+            UpdateStatus::Available(rel) => (
+                format!("Canopy v{} is available", rel.version),
+                "A newer release is ready on GitHub".to_string(),
+                None,
+                true,
+                None,
+            ),
+            UpdateStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                let frac = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let pct = (frac * 100.0).round() as u32;
+                (
+                    format!("Downloading Canopy v{version}…"),
+                    format!("{pct}% complete"),
+                    Some(frac),
+                    false,
+                    None,
+                )
+            }
+            UpdateStatus::Verifying { version } => (
+                format!("Updating to Canopy v{version}"),
+                "Verifying SHA-256 checksum…".to_string(),
+                None,
+                false,
+                Some("Verifying…"),
+            ),
+            UpdateStatus::Installing { version } => (
+                format!("Updating to Canopy v{version}"),
+                "Replacing executable…".to_string(),
+                None,
+                false,
+                Some("Installing…"),
+            ),
+            UpdateStatus::Restarting { version } => (
+                format!("Updating to Canopy v{version}"),
+                "Restarting Canopy…".to_string(),
+                None,
+                false,
+                Some("Restarting…"),
+            ),
+            _ => return None,
+        };
+
+        let card_h = 66.0 * s;
+        let sy = y - ctx.scroll_y;
+        if let Some(rect) = rounded_rect(x, sy, w, card_h, 12.0 * s) {
+            fill_path(ctx.pm, &rect, ctx.c.card_bg);
+            stroke_path(ctx.pm, &rect, ctx.c.active_nav_border, 1.0 * s);
+        }
+
+        let right_reserve = if can_install {
+            132.0 * s
+        } else if progress_frac.is_some() {
+            160.0 * s
+        } else {
+            124.0 * s
+        };
+        let text_max_w = (w - 32.0 * s - right_reserve).max(80.0 * s);
+        let fitted_title = fit_ellipsis(&title, 13.0 * s, FontKind::Bold, text_max_w);
+        let fitted_sub = fit_ellipsis(&sub, 11.2 * s, FontKind::Regular, text_max_w);
+        draw_text(
+            ctx.pm,
+            &fitted_title,
+            x + 16.0 * s,
+            sy + 14.0 * s,
+            13.0 * s,
+            FontKind::Bold,
+            ctx.c.text,
+        );
+        draw_text(
+            ctx.pm,
+            &fitted_sub,
+            x + 16.0 * s,
+            sy + 35.0 * s,
+            11.2 * s,
+            FontKind::Regular,
+            ctx.c.text_dim,
+        );
+
+        if can_install {
+            let bw = 108.0 * s;
+            let bh = 30.0 * s;
+            let bx = x + w - 16.0 * s - bw;
+            let by = sy + (card_h - bh) * 0.5;
+            let st = ctx.push_hit(bx, by, bx + bw, by + bh, Action::InstallUpdate);
+            draw_pill_button(
+                ctx.pm,
+                bx,
+                by,
+                bw,
+                bh,
+                8.0 * s,
+                "Update Now",
+                12.0 * s,
+                if st.pressed {
+                    Color::from_rgba8(8, 114, 224, 255)
+                } else if st.hovered {
+                    ctx.c.accent_hover
+                } else {
+                    ctx.c.accent
+                },
+                Color::WHITE,
+            );
+        } else if let Some(frac) = progress_frac {
+            let bar_w = 136.0 * s;
+            let bar_h = 6.0 * s;
+            let bx = x + w - 16.0 * s - bar_w;
+            let by = sy + (card_h - bar_h) * 0.5;
+            if let Some(track) = rounded_rect(bx, by, bar_w, bar_h, bar_h * 0.5) {
+                fill_path(ctx.pm, &track, ctx.c.toggle_off);
+            }
+            let fw = (bar_w * frac).max(bar_h);
+            if let Some(fill) = rounded_rect(bx, by, fw, bar_h, bar_h * 0.5) {
+                fill_path(ctx.pm, &fill, ctx.c.accent);
+            }
+        } else if let Some(label) = pill_label {
+            let bw = 100.0 * s;
+            let bh = 28.0 * s;
+            let bx = x + w - 16.0 * s - bw;
+            let by = sy + (card_h - bh) * 0.5;
+            draw_pill_button(
+                ctx.pm,
+                bx,
+                by,
+                bw,
+                bh,
+                8.0 * s,
+                label,
+                11.5 * s,
+                ctx.c.pill_bg,
+                ctx.c.text_dim,
+            );
+        }
+
+        Some(card_h)
+    }
+
+    fn draw_software_update_row(
+        &self,
+        ctx: &mut ContentCtx<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        let s = ctx.s;
+        let sy = y - ctx.scroll_y;
+        let title = format!("Canopy v{}", updater::CURRENT_VERSION);
+
+        let (sub, is_error, progress_frac) = match &self.update_status {
+            UpdateStatus::Idle => ("Check GitHub Releases for updates".to_string(), false, None),
+            UpdateStatus::Checking => ("Checking GitHub Releases…".to_string(), false, None),
+            UpdateStatus::UpToDate => ("You're up to date".to_string(), false, None),
+            UpdateStatus::Available(rel) => (
+                format!("Version {} is available to install", rel.version),
+                false,
+                None,
+            ),
+            UpdateStatus::Downloading {
+                version,
+                downloaded,
+                total,
+            } => {
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let msg = if let Some(tot) = total.filter(|&t| t > 0) {
+                    let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                    let pct = ((*downloaded as f64 / tot as f64) * 100.0).round() as u32;
+                    format!("Downloading v{version}… {dl_mb:.1} / {tot_mb:.1} MB ({pct}%)")
+                } else {
+                    format!("Downloading v{version}… {dl_mb:.1} MB")
+                };
+                let frac = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                (msg, false, Some(frac))
+            }
+            UpdateStatus::Verifying { version } => (
+                format!("Verifying v{version} SHA-256 checksum…"),
+                false,
+                None,
+            ),
+            UpdateStatus::Installing { version } => {
+                (format!("Installing Canopy v{version}…"), false, None)
+            }
+            UpdateStatus::Restarting { version } => {
+                (format!("Restarting into Canopy v{version}…"), false, None)
+            }
+            UpdateStatus::Error(err) => (err.clone(), true, None),
+        };
+
+        let right_reserve = match &self.update_status {
+            UpdateStatus::Available(_) => 196.0 * s,
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => 156.0 * s,
+            _ => 126.0 * s,
+        };
+        let text_max_w = (w - 32.0 * s - right_reserve).max(90.0 * s);
+        let fitted_sub = fit_ellipsis(&sub, 11.5 * s, FontKind::Regular, text_max_w);
+
+        draw_text(
+            ctx.pm,
+            &title,
+            x + 16.0 * s,
+            sy + 14.0 * s,
+            13.0 * s,
+            FontKind::Medium,
+            ctx.c.text,
+        );
+        draw_text(
+            ctx.pm,
+            &fitted_sub,
+            x + 16.0 * s,
+            sy + 34.0 * s,
+            11.5 * s,
+            FontKind::Regular,
+            if is_error { ctx.c.red } else { ctx.c.text_dim },
+        );
+
+        let bh = 30.0 * s;
+        let by = sy + if progress_frac.is_some() { 16.0 * s } else { (h - bh) * 0.5 };
+        match &self.update_status {
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                let bw = 138.0 * s;
+                let bx = x + w - 16.0 * s - bw;
+                let st = ctx.push_hit(bx, by, bx + bw, by + bh, Action::CheckForUpdates);
+                draw_pill_button(
+                    ctx.pm,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    8.0 * s,
+                    "Check for Updates",
+                    12.0 * s,
+                    if st.pressed {
+                        ctx.c.pressed
+                    } else if st.hovered {
+                        ctx.c.pill_hover
+                    } else {
+                        ctx.c.pill_bg
+                    },
+                    ctx.c.text,
+                );
+            }
+            UpdateStatus::Checking => {
+                let bw = 104.0 * s;
+                let bx = x + w - 16.0 * s - bw;
+                draw_pill_button(
+                    ctx.pm,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    8.0 * s,
+                    "Checking…",
+                    12.0 * s,
+                    ctx.c.pill_bg,
+                    ctx.c.text_dim,
+                );
+            }
+            UpdateStatus::Available(_) => {
+                let upd_w = 106.0 * s;
+                let notes_w = 66.0 * s;
+                let gap = 8.0 * s;
+                let upd_x = x + w - 16.0 * s - upd_w;
+                let notes_x = upd_x - gap - notes_w;
+
+                let st_n = ctx.push_hit(notes_x, by, notes_x + notes_w, by + bh, Action::OpenReleasePage);
+                draw_pill_button(
+                    ctx.pm,
+                    notes_x,
+                    by,
+                    notes_w,
+                    bh,
+                    8.0 * s,
+                    "Notes",
+                    12.0 * s,
+                    if st_n.pressed {
+                        ctx.c.pressed
+                    } else if st_n.hovered {
+                        ctx.c.pill_hover
+                    } else {
+                        ctx.c.pill_bg
+                    },
+                    ctx.c.text,
+                );
+
+                let st_u = ctx.push_hit(upd_x, by, upd_x + upd_w, by + bh, Action::InstallUpdate);
+                draw_pill_button(
+                    ctx.pm,
+                    upd_x,
+                    by,
+                    upd_w,
+                    bh,
+                    8.0 * s,
+                    "Update Now",
+                    12.0 * s,
+                    if st_u.pressed {
+                        Color::from_rgba8(8, 114, 224, 255)
+                    } else if st_u.hovered {
+                        ctx.c.accent_hover
+                    } else {
+                        ctx.c.accent
+                    },
+                    Color::WHITE,
+                );
+            }
+            UpdateStatus::Downloading { .. } => {
+                let bw = 108.0 * s;
+                let bx = x + w - 16.0 * s - bw;
+                draw_pill_button(
+                    ctx.pm,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    8.0 * s,
+                    "Downloading…",
+                    11.5 * s,
+                    ctx.c.pill_bg,
+                    ctx.c.text_dim,
+                );
+                if let Some(frac) = progress_frac {
+                    let bar_x = x + 16.0 * s;
+                    let bar_w = w - 32.0 * s;
+                    let bar_h = 5.0 * s;
+                    let bar_y = sy + h - 16.0 * s;
+                    if let Some(tr) = rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5) {
+                        fill_path(ctx.pm, &tr, ctx.c.toggle_off);
+                    }
+                    let fw = (bar_w * frac).max(bar_h);
+                    if let Some(fl) = rounded_rect(bar_x, bar_y, fw, bar_h, bar_h * 0.5) {
+                        fill_path(ctx.pm, &fl, ctx.c.accent);
+                    }
+                }
+            }
+            UpdateStatus::Verifying { .. }
+            | UpdateStatus::Installing { .. }
+            | UpdateStatus::Restarting { .. } => {
+                let label = match &self.update_status {
+                    UpdateStatus::Verifying { .. } => "Verifying…",
+                    UpdateStatus::Installing { .. } => "Installing…",
+                    _ => "Restarting…",
+                };
+                let bw = 108.0 * s;
+                let bx = x + w - 16.0 * s - bw;
+                draw_pill_button(
+                    ctx.pm,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    8.0 * s,
+                    label,
+                    11.5 * s,
+                    ctx.c.pill_bg,
+                    ctx.c.text_dim,
+                );
+            }
+        }
     }
 }
 
@@ -2806,6 +3489,7 @@ enum ActionIcon {
     Up,
     Down,
     Close,
+    Image,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2997,6 +3681,24 @@ fn draw_action_icon_ssaa(
             pb.line_to(u * 0.24, u * 0.76);
             if let Some(p) = pb.finish() {
                 stroke_path_round(hi, &p, col, stroke_w);
+            }
+        }
+        ActionIcon::Image => {
+            if let Some(frame) = rounded_rect(u * 0.16, u * 0.20, u * 0.68, u * 0.60, u * 0.12) {
+                stroke_path(hi, &frame, col, stroke_w * 0.85);
+            }
+            if let Some(sun) = circle(u * 0.34, u * 0.38, u * 0.065) {
+                fill_path(hi, &sun, col);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(u * 0.22, u * 0.72);
+            pb.line_to(u * 0.44, u * 0.50);
+            pb.line_to(u * 0.56, u * 0.62);
+            pb.line_to(u * 0.66, u * 0.52);
+            pb.line_to(u * 0.78, u * 0.72);
+            pb.close();
+            if let Some(peaks) = pb.finish() {
+                fill_path(hi, &peaks, col);
             }
         }
     });
@@ -3586,6 +4288,21 @@ unsafe extern "system" fn launcher_wndproc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_STATUS);
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_APP_CHECK_UPDATE => {
+            LAUNCHER.with(|l| {
+                if let Ok(mut guard) = l.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.tab = Tab::System;
+                        st.scroll_y = 0.0;
+                        st.confirm_reset_until = None;
+                        updater::check_now(true, false, true, Some(hwnd.0 as isize));
+                        st.update_status = updater::current_status();
+                        st.render();
+                    }
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 
 [Setup]
@@ -22,6 +22,7 @@ SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
 OutputBaseFilename=Canopy-Setup
+SetupIconFile=..\assets\canopy.ico
 UninstallDisplayIcon={app}\canopy.exe
 LicenseFile=..\LICENSE
 CloseApplications=yes

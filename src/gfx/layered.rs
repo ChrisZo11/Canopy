@@ -9,9 +9,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW,
-    UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, ULW_ALPHA, WNDCLASSEXW,
-    WNDPROC, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, LoadCursorW, LoadImageW,
+    RegisterClassExW, SendMessageW, UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, ULW_ALPHA, WM_SETICON, WNDCLASSEXW, WNDPROC,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -65,11 +67,15 @@ impl LayeredWindow {
     ) -> Result<Self, String> {
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let big_icon = load_app_icon(false);
+            let small_icon = load_app_icon(true);
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: wndproc,
                 hInstance: hinst.into(),
+                hIcon: big_icon,
+                hIconSm: small_icon,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
@@ -92,6 +98,18 @@ impl LayeredWindow {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+            if !big_icon.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
+            }
+            if !small_icon.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(small_icon.0 as isize),
+                );
+            }
 
             Ok(Self {
                 hwnd,
@@ -221,6 +239,31 @@ impl Drop for LayeredWindow {
                 let _ = DestroyWindow(self.hwnd);
                 self.hwnd = HWND::default();
             }
+        }
+    }
+}
+
+/// Loads the embedded Canopy application icon resource (`small = true` for 16px/tray/titlebar).
+pub fn load_app_icon(small: bool) -> HICON {
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let (cx, cy) = if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        };
+        match LoadImageW(
+            hinst,
+            PCWSTR(crate::msg::APP_ICON_RES_ID as usize as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            Ok(h) => HICON(h.0),
+            Err(_) => HICON::default(),
         }
     }
 }

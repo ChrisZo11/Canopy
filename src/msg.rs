@@ -21,16 +21,19 @@ pub const WM_APP_SYSCTRL_UPDATED: u32 = WM_APP_BASE + 19;
 pub const WM_APP_OPEN_MENUBAR_MENU: u32 = WM_APP_BASE + 20;
 pub const WM_APP_OPEN_APP_SUBMENU: u32 = WM_APP_BASE + 21;
 pub const WM_APP_SYSTRAY_UPDATED: u32 = WM_APP_BASE + 22;
+pub const WM_APP_CHECK_UPDATE: u32 = WM_APP_BASE + 23;
 
 pub const TIMER_CONFIG_POLL: usize = 1;
 pub const TIMER_TASKBAR_RESHOW: usize = 2;
 pub const TIMER_TRACKER_COALESCE: usize = 3;
 pub const TIMER_TASKBAR_GUARD: usize = 4;
 pub const TIMER_DEMO: usize = 5;
+pub const TIMER_UPDATE_CHECK: usize = 6;
 
 pub const HOTKEY_EMERGENCY_QUIT: i32 = 1;
 
 pub const TRAY_ICON_ID: u32 = 1;
+pub const APP_ICON_RES_ID: u16 = 1;
 
 /// Magic `dwExtraInfo` value used for synthetic `SendInput` events so our LL hook ignores them.
 pub const INJECT_MAGIC: usize = 0x4D41_4353; // "MACS"

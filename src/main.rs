@@ -28,13 +28,14 @@ mod taskbar;
 mod theme;
 mod tracker;
 mod tray;
+mod updater;
 mod watchdog;
 
 use crate::config::Config;
 use crate::msg::{
     HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_TASKBAR_GUARD,
-    TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME,
-    WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_OPEN_APP_SUBMENU,
+    TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK, WM_APP_FOREGROUND_CHANGED,
+    WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_OPEN_APP_SUBMENU,
     WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT,
     WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
     WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
@@ -108,11 +109,55 @@ pub(crate) fn init_logging() {
     }
 }
 
+fn wait_for_pid_exit(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 10_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut wait_pid: Option<u32> = None;
+    let mut check_update_flag = false;
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "--wait-pid" {
+            if let Some(pid_str) = raw_args.get(i + 1) {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    wait_pid = Some(pid);
+                }
+                i += 2;
+                continue;
+            }
+        } else if a == "--check-update" {
+            check_update_flag = true;
+            i += 1;
+            continue;
+        }
+        args.push(raw_args[i].clone());
+        i += 1;
+    }
+
+    if let Some(pid) = wait_pid {
+        wait_for_pid_exit(pid);
+    }
+
     runtime::init_path();
 
-    match args.get(1).map(|s| s.as_str()) {
+    let mode = args.get(1).map(|s| s.as_str());
+    if mode != Some("--watchdog") {
+        updater::cleanup_old_binaries();
+    }
+
+    match mode {
         Some("--restore") => {
             init_logging();
             let restored = taskbar::restore_from_runtime_file();
@@ -149,10 +194,18 @@ fn main() {
             run_shell(demo);
         }
         None | Some("--launcher") | Some("--settings") => {
-            launcher_ui::run();
+            if check_update_flag {
+                launcher_ui::run_check_update();
+            } else {
+                launcher_ui::run();
+            }
         }
         _ => {
-            launcher_ui::run();
+            if check_update_flag {
+                launcher_ui::run_check_update();
+            } else {
+                launcher_ui::run();
+            }
         }
     }
 }
@@ -271,6 +324,10 @@ fn run_shell(demo: DemoMode) {
     if demo != DemoMode::None {
         unsafe {
             let _ = SetTimer(core_hwnd, TIMER_DEMO, 2000, None);
+        }
+    } else if cfg.updates.auto_check {
+        unsafe {
+            let _ = SetTimer(core_hwnd, TIMER_UPDATE_CHECK, 30_000, None);
         }
     }
     frameclock::start(core_hwnd);
@@ -414,6 +471,16 @@ unsafe extern "system" fn core_wndproc(
                         7 => flyout::show_demo(flyout::FlyoutKind::Battery),
                         8 => flyout::show_demo(flyout::FlyoutKind::AppTray),
                         _ => {}
+                    }
+                }
+                TIMER_UPDATE_CHECK => {
+                    let _ = SetTimer(hwnd, TIMER_UPDATE_CHECK, 3_600_000, None);
+                    let updates = CORE
+                        .with(|c| c.borrow().as_ref().map(|s| s.cfg.updates.clone()));
+                    if let Some(u) = updates {
+                        if u.auto_check {
+                            updater::check_now(false, u.auto_install, false, Some(hwnd.0 as isize));
+                        }
                     }
                 }
                 _ => {}
@@ -568,6 +635,7 @@ unsafe extern "system" fn core_wndproc(
             let _ = KillTimer(hwnd, TIMER_CONFIG_POLL);
             let _ = KillTimer(hwnd, TIMER_TASKBAR_RESHOW);
             let _ = KillTimer(hwnd, TIMER_TASKBAR_GUARD);
+            let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
             let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_QUIT);
             PostQuitMessage(0);
             LRESULT(0)
@@ -616,6 +684,15 @@ fn apply_new_config(new_cfg: Config) {
         flyout::on_theme_changed(&cfg);
         if let Some(h) = core_hwnd {
             menubar::apply_config(&cfg, h);
+            if !is_demo_mode() {
+                unsafe {
+                    if cfg.updates.auto_check {
+                        let _ = SetTimer(h, TIMER_UPDATE_CHECK, 3_600_000, None);
+                    } else {
+                        let _ = KillTimer(h, TIMER_UPDATE_CHECK);
+                    }
+                }
+            }
         }
     }
 }

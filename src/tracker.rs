@@ -10,11 +10,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{
@@ -353,6 +354,13 @@ unsafe fn get_class_name(hwnd: HWND) -> String {
 }
 
 fn get_window_aumid(hwnd: HWND) -> Option<String> {
+    if let Some(aumid) = get_window_prop_aumid(hwnd) {
+        return Some(aumid);
+    }
+    get_process_aumid(hwnd)
+}
+
+fn get_window_prop_aumid(hwnd: HWND) -> Option<String> {
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
         let pv = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
@@ -363,6 +371,31 @@ fn get_window_aumid(hwnd: HWND) -> Option<String> {
         let s = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
         s.filter(|v| !v.is_empty())
+    }
+}
+
+fn get_process_aumid(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let err = GetApplicationUserModelId(proc_h, &mut len, PWSTR(buf.as_mut_ptr()));
+        let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+        if err == ERROR_SUCCESS && len > 1 {
+            let slice = &buf[..(len as usize).min(buf.len())];
+            let s = String::from_utf16_lossy(slice)
+                .trim_end_matches('\0')
+                .to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
     }
 }
 

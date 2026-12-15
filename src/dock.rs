@@ -46,6 +46,7 @@ struct DockItem {
     pinned_path: Option<String>,
     label: String,
     icon_path: String,
+    custom_icon: Option<String>,
     running: Option<AppGroup>,
     is_divider_before: bool,
     base_center_x: f32,
@@ -73,6 +74,7 @@ struct DragState {
     pin_entry: String,
     label: String,
     icon_path: String,
+    custom_icon: Option<String>,
     grab_offset_x: f32,
     grab_offset_y: f32,
     cur_sx: i32,
@@ -304,6 +306,7 @@ pub fn on_theme_changed() {
 pub fn apply_config(cfg: &Config) {
     let mut outcome = CancelOutcome::default();
     let mut animate = false;
+    icons::clear_cache();
 
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
@@ -383,6 +386,13 @@ impl DockState {
         if let Some(app_aumid) = &app.aumid {
             if app_aumid.to_ascii_lowercase() == p_low {
                 return true;
+            }
+            if let Some(pinned_family) = icons::windows_apps_package_family(pinned) {
+                if let Some(app_family) = app_aumid.split('!').next() {
+                    if app_family.eq_ignore_ascii_case(&pinned_family) {
+                        return true;
+                    }
+                }
             }
         }
         let resolved = self.resolve_lnk(pinned);
@@ -538,6 +548,20 @@ impl DockState {
                         .unwrap_or_else(|| a.exe.clone())
                 })
                 .unwrap_or_else(|| pinned.clone());
+            let custom_icon = self
+                .cfg
+                .dock
+                .custom_icon_for(pinned)
+                .or_else(|| {
+                    matched.as_ref().and_then(|a| {
+                        a.aumid.as_ref().and_then(|u| {
+                            self.cfg
+                                .dock
+                                .custom_icon_for(&format!(r"shell:AppsFolder\{u}"))
+                        })
+                    })
+                })
+                .map(str::to_string);
 
             new_items.push(DockItem {
                 id,
@@ -545,6 +569,7 @@ impl DockState {
                 pinned_path: Some(pinned.clone()),
                 label,
                 icon_path,
+                custom_icon,
                 running: matched,
                 is_divider_before: false,
                 base_center_x: 0.0,
@@ -567,6 +592,12 @@ impl DockState {
                 .as_ref()
                 .map(|u| format!(r"shell:AppsFolder\{u}"))
                 .unwrap_or_else(|| app.exe.clone());
+            let custom_icon = self
+                .cfg
+                .dock
+                .custom_icon_for(&icon_path)
+                .or_else(|| self.cfg.dock.custom_icon_for(&app.exe))
+                .map(str::to_string);
             let id = format!("run:{}", app.key);
             let (cur, off_x, last_cx) = prev_by_id
                 .get(&id)
@@ -579,6 +610,7 @@ impl DockState {
                 pinned_path: None,
                 label: app.name.clone(),
                 icon_path,
+                custom_icon,
                 running: Some(app),
                 is_divider_before: has_pinned && first_unpinned,
                 base_center_x: 0.0,
@@ -930,7 +962,14 @@ impl DockState {
                 hovered_rect = [ix, iy, sz, sz];
             }
 
-            let icon_pm = icons::get_icon(&self.items[i].icon_path, &self.items[i].label);
+            let icon_pm = match &self.items[i].custom_icon {
+                Some(custom) => icons::get_custom_icon(
+                    custom,
+                    &self.items[i].icon_path,
+                    &self.items[i].label,
+                ),
+                None => icons::get_icon(&self.items[i].icon_path, &self.items[i].label),
+            };
             let sx = sz / icon_pm.width() as f32;
             let sy = sz / icon_pm.height() as f32;
             let paint = PixmapPaint {
@@ -1006,7 +1045,10 @@ impl DockState {
             fill_path(&mut pixmap, &shadow_path, Color::from_rgba8(0, 0, 0, 75));
         }
 
-        let icon_pm = icons::get_icon(&drag.icon_path, &drag.label);
+        let icon_pm = match &drag.custom_icon {
+            Some(custom) => icons::get_custom_icon(custom, &drag.icon_path, &drag.label),
+            None => icons::get_icon(&drag.icon_path, &drag.label),
+        };
         let sx = g_icon / icon_pm.width() as f32;
         let sy = g_icon / icon_pm.height() as f32;
         let paint = PixmapPaint {
@@ -1412,6 +1454,7 @@ unsafe extern "system" fn dock_wndproc(
                                                 pin_entry,
                                                 label: item.label.clone(),
                                                 icon_path: item.icon_path.clone(),
+                                                custom_icon: item.custom_icon.clone(),
                                                 grab_offset_x: press.grab_offset_x,
                                                 grab_offset_y: press.grab_offset_y,
                                                 cur_sx: sx,

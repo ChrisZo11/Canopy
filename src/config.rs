@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -18,6 +19,17 @@ pub struct Config {
     pub hot_corners: HotCornersConfig,
     pub quick_look: QuickLookConfig,
     pub hide_taskbar: bool,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdatesConfig {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_install: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +40,8 @@ pub struct DockConfig {
     pub auto_hide: bool,
     pub genie: bool,
     pub pinned: Vec<String>,
+    #[serde(default)]
+    pub custom_icons: HashMap<String, String>,
     pub show_recents: bool,
     pub downloads_stack: bool,
     pub position: String,
@@ -97,6 +111,16 @@ impl Default for Config {
             hot_corners: HotCornersConfig::default(),
             quick_look: QuickLookConfig::default(),
             hide_taskbar: true,
+            updates: UpdatesConfig::default(),
+        }
+    }
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_install: false,
         }
     }
 }
@@ -114,10 +138,42 @@ impl Default for DockConfig {
                 r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string(),
                 r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".to_string(),
             ],
+            custom_icons: HashMap::new(),
             show_recents: true,
             downloads_stack: true,
             position: "bottom".to_string(),
         }
+    }
+}
+
+impl DockConfig {
+    /// Look up a user-configured custom image path for a dock entry.
+    pub fn custom_icon_for(&self, entry: &str) -> Option<&str> {
+        let low = entry.to_ascii_lowercase();
+        self.custom_icons
+            .get(&low)
+            .or_else(|| self.custom_icons.get(entry))
+            .or_else(|| {
+                self.custom_icons
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(entry))
+                    .map(|(_, v)| v)
+            })
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Assign a custom image path to a dock entry (normalized lowercase key).
+    pub fn set_custom_icon(&mut self, entry: &str, image_path: String) {
+        self.clear_custom_icon(entry);
+        self.custom_icons.insert(entry.to_ascii_lowercase(), image_path);
+    }
+
+    /// Remove any custom image mapping for a dock entry.
+    pub fn clear_custom_icon(&mut self, entry: &str) -> bool {
+        let before = self.custom_icons.len();
+        self.custom_icons.retain(|k, _| !k.eq_ignore_ascii_case(entry));
+        self.custom_icons.len() != before
     }
 }
 
@@ -271,5 +327,43 @@ pub fn poll_reload() -> Option<Config> {
             log::warn!("Hot reload skipped due to parse error: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_icon_helpers_are_case_insensitive() {
+        let mut dock = DockConfig::default();
+        assert_eq!(dock.custom_icon_for(r"C:\Apps\Test.exe"), None);
+
+        dock.set_custom_icon(r"C:\Apps\Test.exe", r"D:\Icons\custom.png".to_string());
+        assert_eq!(
+            dock.custom_icon_for(r"c:\apps\test.exe"),
+            Some(r"D:\Icons\custom.png")
+        );
+
+        assert!(dock.clear_custom_icon(r"C:\APPS\TEST.EXE"));
+        assert!(!dock.clear_custom_icon(r"C:\Apps\Test.exe"));
+        assert_eq!(dock.custom_icon_for(r"C:\Apps\Test.exe"), None);
+    }
+
+    #[test]
+    fn updates_config_defaults_and_deserialize() {
+        let def = UpdatesConfig::default();
+        assert!(def.auto_check);
+        assert!(!def.auto_install);
+
+        let parsed: Config = serde_json::from_str("{}").expect("empty config should parse");
+        assert!(parsed.updates.auto_check);
+        assert!(!parsed.updates.auto_install);
+
+        let custom: Config =
+            serde_json::from_str(r#"{"updates":{"autoCheck":false,"autoInstall":true}}"#)
+                .expect("updates config should parse");
+        assert!(!custom.updates.auto_check);
+        assert!(custom.updates.auto_install);
     }
 }

@@ -2,6 +2,16 @@
 
 All notable changes to Canopy will be documented in this file.
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **In-App Auto-Updater (`src/updater.rs`, `src/launcher_ui.rs`, `src/applemenu.rs`, `src/tray.rs`, `src/main.rs`, `src/config.rs`):** Built-in WinHTTP updater that checks GitHub Releases on a persisted 6-hour cooldown (`%APPDATA%\Canopy\update_state.json`), downloads `canopy.exe` with live progress, verifies PE headers and `SHA256SUMS.txt` checksums, atomically swaps the running binary (updating Inno Setup's `DisplayVersion` registry value and cleaning up `canopy.exe.old*` on restart), and relaunches via `--wait-pid`. Configurable via `updates.autoCheck` / `updates.autoInstall`, Launcher's **System** tab, Apple/Tray menu items, and `canopy.exe --check-update`.
+- **Custom Dock Icons (`src/config.rs`, `src/dock.rs`, `src/gfx/icons.rs`, `src/launcher_ui.rs`):** Added `dock.customIcons` support and a native file picker in Canopy Launcher so any pinned or running Dock app can use a custom `.png`, `.ico`, `.jpg`, `.webp`, or `.bmp` icon (with square aspect-preserving fit and reset-to-default).
+- **Native App Icon & Windows Version Resources (`assets/canopy.ico`, `tools/gen_icon.py`, `build.rs`, `installer/canopy.iss`, `src/gfx/layered.rs`, `src/tray.rs`):** Added a pure-Python multi-resolution `.ico` generator (16–256 px) and pure-Rust `build.rs` resource compiler embedding `RT_ICON`, `RT_GROUP_ICON`, and `VS_VERSION_INFO` into `canopy.exe`, plus custom installer and tray/window icons.
+
+### Changed & Fixed
+- **MSIX / Windows Store App Matching & Icons (`src/tracker.rs`, `src/dock.rs`, `src/gfx/icons.rs`):** Added `GetApplicationUserModelId` process AUMID fallback in `tracker.rs` and `WindowsApps` package-family matching in `dock.rs` and `icons.rs` so Store/MSIX windows group properly under pinned `shell:AppsFolder\...` entries and render their high-res app icons.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

@@ -34,6 +34,7 @@ const CMD_EDIT_CONFIG: usize = 3010;
 const CMD_RELOAD_CONFIG: usize = 3011;
 const CMD_QUIT_CANOPY: usize = 3012;
 const CMD_OPEN_LAUNCHER: usize = 3013;
+const CMD_CHECK_UPDATES: usize = 3014;
 const CMD_RECENT_BASE: usize = 3100;
 
 pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
@@ -85,6 +86,13 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         if let Ok(sub_ms) = CreatePopupMenu() {
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_OPEN_LAUNCHER, w!("Canopy Settings & Launcher…"));
+            if let Some(ver) = crate::updater::available_version() {
+                let label = format!("Install Update (v{ver})…");
+                let wide: Vec<u16> = OsStr::new(&label).encode_wide().chain(Some(0)).collect();
+                let _ = AppendMenuW(sub_ms, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide.as_ptr()));
+            } else {
+                let _ = AppendMenuW(sub_ms, MF_STRING, CMD_CHECK_UPDATES, w!("Check for Updates…"));
+            }
             let _ = AppendMenuW(sub_ms, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config (JSON)"));
             let _ = AppendMenuW(sub_ms, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
@@ -149,6 +157,7 @@ pub fn show(menu_hwnd: HWND, screen_x: i32, screen_y: i32, core_hwnd: HWND) {
                 }
             }
             CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
+            CMD_CHECK_UPDATES => crate::launcher_ui::open_or_focus_launcher_for_update(),
             CMD_EDIT_CONFIG => tray::open_config_in_editor(),
             CMD_RELOAD_CONFIG => {
                 let _ = PostMessageW(core_hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));

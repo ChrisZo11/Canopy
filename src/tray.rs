@@ -2,14 +2,14 @@ use crate::config;
 use crate::msg::{TRAY_ICON_ID, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_TRAY};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION, MF_STRING, TPM_LEFTALIGN,
+    SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
@@ -17,6 +17,7 @@ const CMD_EDIT_CONFIG: usize = 1001;
 const CMD_RELOAD_CONFIG: usize = 1002;
 const CMD_QUIT: usize = 1003;
 const CMD_OPEN_LAUNCHER: usize = 1004;
+const CMD_CHECK_UPDATES: usize = 1005;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -33,7 +34,10 @@ impl TrayIcon {
             return;
         }
         unsafe {
-            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let mut icon = crate::gfx::layered::load_app_icon(true);
+            if icon.is_invalid() {
+                icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            }
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: self.hwnd,
@@ -75,6 +79,14 @@ impl TrayIcon {
                 return;
             };
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_LAUNCHER, w!("Open Canopy Launcher…"));
+            if let Some(ver) = crate::updater::available_version() {
+                let label = format!("Install Update (v{ver})…");
+                let wide: Vec<u16> = OsStr::new(&label).encode_wide().chain(Some(0)).collect();
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATES, PCWSTR(wide.as_ptr()));
+            } else {
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATES, w!("Check for Updates…"));
+            }
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_EDIT_CONFIG, w!("Edit Config (JSON)"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit Canopy"));
@@ -95,6 +107,7 @@ impl TrayIcon {
 
             match cmd.0 as usize {
                 CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
+                CMD_CHECK_UPDATES => crate::launcher_ui::open_or_focus_launcher_for_update(),
                 CMD_EDIT_CONFIG => open_config_in_editor(),
                 CMD_RELOAD_CONFIG => {
                     let _ = PostMessageW(self.hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));

@@ -6,7 +6,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-0a84ff?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.3.0-0a84ff?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-11%20x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/ChrisZo11/Canopy/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Win32%20%2B%20tiny--skia-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/binary-~1.3%20MB-5e5ce6?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
@@ -109,10 +109,10 @@ Double-click `canopy.exe` and you get a native control room for the shell. One c
 | Page | What you can do |
 |---|---|
 | **General** | Start / Stop / Restart the shell, *Run on Windows Startup*, hide the Windows taskbar, Auto / Dark / Light theme |
-| **Dock** | Icon size and magnification with a live preview, plus a pinned-app manager that shows real app icons |
+| **Dock** | Icon size and magnification with a live preview, plus a pinned-app manager with real app icons and custom icon overrides |
 | **Menu Bar** | Layout, clock format, and which indicators show (Wi-Fi, battery, volume, Bluetooth, tray) |
 | **Shortcuts** | Spotlight hotkey and what the bare <kbd>Win</kbd> key does |
-| **System** | Taskbar recovery tools |
+| **System** | In-app GitHub Releases auto-updater, taskbar recovery tools, config files, and reset |
 
 Every change reloads live. You never need to restart the shell.
 
@@ -262,6 +262,7 @@ Canopy creates `%APPDATA%\Canopy\config.json` on first run and **hot-reloads it 
 | `dock.iconSize` | `56` | Base dock tile size in dip |
 | `dock.magnify` | `1.75` | Cosine magnification factor (`1.0` turns magnification off) |
 | `dock.pinned` | `[...]` | Exe paths, `.lnk`, or `shell:AppsFolder\<AUMID>` entries |
+| `dock.customIcons` | `{}` | Map of pinned/running app entries to custom icon paths (`.png`, `.ico`, `.jpg`, `.webp`, `.bmp`) |
 | `menuBar.enabled` | `true` | Turn the top menu bar on or off |
 | `menuBar.height` | `26` | Menu bar height in dip |
 | `menuBar.transparent` | `true` | Transparent menu bar overlay with a text drop shadow |
@@ -273,6 +274,8 @@ Canopy creates `%APPDATA%\Canopy\config.json` on first run and **hot-reloads it 
 | `menuBar.showBluetooth` | `false` | Show a separate Bluetooth icon |
 | `spotlight.hotkey` | `"Alt+Space"` | `"Alt+Space"`, `"Win+Space"`, or `"Ctrl+Space"` |
 | `switcher.enabled` | `true` | Turn the <kbd>Alt</kbd>+<kbd>Tab</kbd> switcher on or off |
+| `updates.autoCheck` | `true` | Automatically check GitHub Releases for new Canopy versions (6-hour cooldown) |
+| `updates.autoInstall` | `false` | Automatically download, SHA-256 verify, and install available updates |
 
 </details>
 
@@ -286,6 +289,7 @@ Canopy creates `%APPDATA%\Canopy\config.json` on first run and **hot-reloads it 
 ```powershell
 canopy.exe                  # Open the Canopy Launcher & Settings
 canopy.exe --shell          # Start the desktop shell directly (used by Run on Startup)
+canopy.exe --check-update   # Open Launcher on the Updates panel and check for updates
 canopy.exe --restore        # Emergency taskbar restore (if Canopy was force-killed)
 
 # Preview individual overlays without hiding the taskbar
