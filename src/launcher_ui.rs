@@ -531,6 +531,7 @@ enum Action {
     ToggleAutoCheckUpdates,
     ToggleAutoInstallUpdates,
     JumpToUpdates,
+    ShowAboutCanopy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -711,6 +712,7 @@ struct LauncherState {
     toast_until: Option<Instant>,
     confirm_reset_until: Option<Instant>,
     update_status: UpdateStatus,
+    manual_update_dialog: bool,
 }
 
 thread_local! {
@@ -848,6 +850,7 @@ fn run_with_options(open_updates_tab: bool) {
         toast_until: None,
         confirm_reset_until: None,
         update_status: updater::current_status(),
+        manual_update_dialog: open_updates_tab,
     };
     state.render();
 
@@ -1116,6 +1119,7 @@ impl LauncherState {
             Action::SetTheme(choice) => {
                 self.cfg.theme = choice.as_str().to_string();
                 self.save_and_apply("Theme updated");
+                crate::about::on_theme_changed(&self.cfg);
             }
             Action::SetSlider(kind, x0, x1) => {
                 let w = (x1 - x0).max(1.0);
@@ -1308,6 +1312,7 @@ impl LauncherState {
                 }
             }
             Action::CheckForUpdates => {
+                self.manual_update_dialog = true;
                 updater::check_now(true, false, true, Some(self.win.hwnd.0 as isize));
                 self.update_status = updater::current_status();
             }
@@ -1338,11 +1343,14 @@ impl LauncherState {
                 self.target_scroll_y = 0.0;
                 self.confirm_reset_until = None;
             }
+            Action::ShowAboutCanopy => {
+                crate::about::show_canopy(&self.cfg, true);
+            }
         }
         self.render();
     }
 
-    fn on_timer(&mut self) {
+    fn on_timer(&mut self) -> Option<UpdateStatus> {
         let mut dirty = false;
         let now = Instant::now();
 
@@ -1407,16 +1415,28 @@ impl LauncherState {
             dirty = true;
         }
 
+        let mut dialog_status = None;
+        if self.manual_update_dialog
+            && !matches!(
+                self.update_status,
+                UpdateStatus::Idle | UpdateStatus::Checking
+            )
+        {
+            self.manual_update_dialog = false;
+            dialog_status = Some(self.update_status.clone());
+        }
+
         if updater::should_exit_after_update() {
             unsafe {
                 let _ = DestroyWindow(self.win.hwnd);
             }
-            return;
+            return None;
         }
 
         if dirty {
             self.render();
         }
+        dialog_status
     }
 }
 
@@ -1738,10 +1758,36 @@ impl LauncherState {
             stroke_path(pm, &p, Color::from_rgba8(0, 0, 0, 46), 0.7 * s);
         }
 
-        // Brand header: cached 4x-SSAA Canopy logo + title + version
+        // Brand header: cached 4x-SSAA Canopy logo + title + version (click opens About Canopy)
         let logo_x = x0 + 18.0 * s;
         let logo_y = y0 + 46.0 * s;
         let logo_sz = 36.0 * s;
+        let st_brand = self.push_hit(
+            x0 + 12.0 * s,
+            logo_y - 4.0 * s,
+            x0 + w - 12.0 * s,
+            logo_y + logo_sz + 4.0 * s,
+            Action::ShowAboutCanopy,
+        );
+        if st_brand.hovered || st_brand.pressed {
+            if let Some(bg) = rounded_rect(
+                x0 + 12.0 * s,
+                logo_y - 4.0 * s,
+                w - 24.0 * s,
+                logo_sz + 8.0 * s,
+                8.0 * s,
+            ) {
+                fill_path(
+                    pm,
+                    &bg,
+                    if st_brand.pressed {
+                        c.pressed
+                    } else {
+                        c.hover
+                    },
+                );
+            }
+        }
         let logo_px = logo_sz.round().max(16.0) as u32;
         if self.logo_cache.as_ref().map(|(p, _)| *p) != Some(logo_px) {
             self.logo_cache = render_canopy_logo(logo_px, s).map(|p| (logo_px, p));
@@ -3032,7 +3078,7 @@ impl LauncherState {
             w,
             tog_h,
             "Check for Updates Automatically",
-            "Periodically look for new Canopy releases on GitHub",
+            "Periodically check for new Canopy versions",
             self.cfg.updates.auto_check,
             ToggleKey::AutoCheckUpdates,
             Action::ToggleAutoCheckUpdates,
@@ -3261,7 +3307,7 @@ impl LauncherState {
         let (title, sub, progress_frac, can_install, pill_label) = match &self.update_status {
             UpdateStatus::Available(rel) => (
                 format!("Canopy v{} is available", rel.version),
-                "A newer release is ready on GitHub".to_string(),
+                "A newer version is ready to install".to_string(),
                 None,
                 true,
                 None,
@@ -3415,11 +3461,15 @@ impl LauncherState {
         let title = format!("Canopy v{}", updater::CURRENT_VERSION);
 
         let (sub, is_error, progress_frac) = match &self.update_status {
-            UpdateStatus::Idle => ("Check GitHub Releases for updates".to_string(), false, None),
-            UpdateStatus::Checking => ("Checking GitHub Releases…".to_string(), false, None),
-            UpdateStatus::UpToDate => ("You're up to date".to_string(), false, None),
+            UpdateStatus::Idle => (None, false, None),
+            UpdateStatus::Checking => (Some("Checking for updates…".to_string()), false, None),
+            UpdateStatus::UpToDate => (
+                Some("You are running the latest version".to_string()),
+                false,
+                None,
+            ),
             UpdateStatus::Available(rel) => (
-                format!("Version {} is available to install", rel.version),
+                Some(format!("Version {} is available to install", rel.version)),
                 false,
                 None,
             ),
@@ -3440,20 +3490,24 @@ impl LauncherState {
                     .filter(|&t| t > 0)
                     .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
                     .unwrap_or(0.0);
-                (msg, false, Some(frac))
+                (Some(msg), false, Some(frac))
             }
             UpdateStatus::Verifying { version } => (
-                format!("Verifying v{version} SHA-256 checksum…"),
+                Some(format!("Verifying v{version} SHA-256 checksum…")),
                 false,
                 None,
             ),
-            UpdateStatus::Installing { version } => {
-                (format!("Installing Canopy v{version}…"), false, None)
-            }
-            UpdateStatus::Restarting { version } => {
-                (format!("Restarting into Canopy v{version}…"), false, None)
-            }
-            UpdateStatus::Error(err) => (err.clone(), true, None),
+            UpdateStatus::Installing { version } => (
+                Some(format!("Installing Canopy v{version}…")),
+                false,
+                None,
+            ),
+            UpdateStatus::Restarting { version } => (
+                Some(format!("Restarting into Canopy v{version}…")),
+                false,
+                None,
+            ),
+            UpdateStatus::Error(err) => (Some(err.clone()), true, None),
         };
 
         let right_reserve = match &self.update_status {
@@ -3462,26 +3516,38 @@ impl LauncherState {
             _ => 126.0 * s,
         };
         let text_max_w = (w - 32.0 * s - right_reserve).max(90.0 * s);
-        let fitted_sub = fit_ellipsis(&sub, 11.5 * s, FontKind::Regular, text_max_w);
 
-        draw_text(
-            ctx.pm,
-            &title,
-            x + 16.0 * s,
-            sy + 14.0 * s,
-            13.0 * s,
-            FontKind::Medium,
-            ctx.c.text,
-        );
-        draw_text(
-            ctx.pm,
-            &fitted_sub,
-            x + 16.0 * s,
-            sy + 34.0 * s,
-            11.5 * s,
-            FontKind::Regular,
-            if is_error { ctx.c.red } else { ctx.c.text_dim },
-        );
+        if let Some(sub_text) = sub {
+            let fitted_sub = fit_ellipsis(&sub_text, 11.5 * s, FontKind::Regular, text_max_w);
+            draw_text(
+                ctx.pm,
+                &title,
+                x + 16.0 * s,
+                sy + 14.0 * s,
+                13.0 * s,
+                FontKind::Medium,
+                ctx.c.text,
+            );
+            draw_text(
+                ctx.pm,
+                &fitted_sub,
+                x + 16.0 * s,
+                sy + 34.0 * s,
+                11.5 * s,
+                FontKind::Regular,
+                if is_error { ctx.c.red } else { ctx.c.text_dim },
+            );
+        } else {
+            draw_text_vcentered(
+                ctx.pm,
+                &title,
+                x + 16.0 * s,
+                sy + h * 0.5,
+                13.0 * s,
+                FontKind::Medium,
+                ctx.c.text,
+            );
+        }
 
         let bh = 30.0 * s;
         let by = sy + if progress_frac.is_some() { 16.0 * s } else { (h - bh) * 0.5 };
@@ -4189,7 +4255,7 @@ fn draw_action_icon_ssaa(
     });
 }
 
-fn render_canopy_logo(px: u32, scale: f32) -> Option<Pixmap> {
+pub(crate) fn render_canopy_logo(px: u32, scale: f32) -> Option<Pixmap> {
     let mut pm = Pixmap::new(px, px)?;
     let k = 4.0;
     let u = px as f32 * k;
@@ -4450,13 +4516,27 @@ unsafe extern "system" fn launcher_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS {
-                LAUNCHER.with(|l| {
+                let dialog_status = LAUNCHER.with(|l| {
                     if let Ok(mut guard) = l.try_borrow_mut() {
                         if let Some(s) = guard.as_mut() {
-                            s.on_timer();
+                            return s.on_timer();
                         }
                     }
+                    None
                 });
+                if let Some(status) = dialog_status {
+                    if updater::show_check_result_dialog(hwnd, &status) {
+                        updater::start_install(true, Some(hwnd.0 as isize));
+                        LAUNCHER.with(|l| {
+                            if let Ok(mut guard) = l.try_borrow_mut() {
+                                if let Some(s) = guard.as_mut() {
+                                    s.update_status = updater::current_status();
+                                    s.render();
+                                }
+                            }
+                        });
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -4841,6 +4921,7 @@ unsafe extern "system" fn launcher_wndproc(
                         if let Ok(mut guard) = l.try_borrow_mut() {
                             if let Some(st) = guard.as_mut() {
                                 st.render();
+                                crate::about::on_theme_changed(&st.cfg);
                             }
                         }
                     });
@@ -4851,6 +4932,7 @@ unsafe extern "system" fn launcher_wndproc(
         WM_DESTROY => {
             frameclock::stop();
             let _ = KillTimer(hwnd, TIMER_STATUS);
+            crate::about::destroy();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -4862,6 +4944,7 @@ unsafe extern "system" fn launcher_wndproc(
                         st.scroll_y = 0.0;
                         st.target_scroll_y = 0.0;
                         st.confirm_reset_until = None;
+                        st.manual_update_dialog = true;
                         updater::check_now(true, false, true, Some(hwnd.0 as isize));
                         st.update_status = updater::current_status();
                         st.render();

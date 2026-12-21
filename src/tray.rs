@@ -1,5 +1,7 @@
 use crate::config;
-use crate::msg::{TRAY_ICON_ID, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_TRAY};
+use crate::msg::{
+    TRAY_ICON_ID, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT_CANOPY, WM_APP_TRAY,
+};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
@@ -18,6 +20,7 @@ const CMD_RELOAD_CONFIG: usize = 1002;
 const CMD_QUIT: usize = 1003;
 const CMD_OPEN_LAUNCHER: usize = 1004;
 const CMD_CHECK_UPDATES: usize = 1005;
+const CMD_ABOUT_CANOPY: usize = 1006;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -79,6 +82,7 @@ impl TrayIcon {
                 return;
             };
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_LAUNCHER, w!("Open Canopy Launcher…"));
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_ABOUT_CANOPY, w!("About Canopy"));
             if let Some(ver) = crate::updater::available_version() {
                 let label = format!("Install Update (v{ver})…");
                 let wide: Vec<u16> = OsStr::new(&label).encode_wide().chain(Some(0)).collect();
@@ -107,6 +111,9 @@ impl TrayIcon {
 
             match cmd.0 as usize {
                 CMD_OPEN_LAUNCHER => crate::launcher_ui::open_or_focus_launcher(),
+                CMD_ABOUT_CANOPY => {
+                    let _ = PostMessageW(self.hwnd, WM_APP_SHOW_ABOUT_CANOPY, WPARAM(0), LPARAM(0));
+                }
                 CMD_CHECK_UPDATES => crate::launcher_ui::open_or_focus_launcher_for_update(),
                 CMD_EDIT_CONFIG => open_config_in_editor(),
                 CMD_RELOAD_CONFIG => {

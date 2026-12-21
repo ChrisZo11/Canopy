@@ -37,7 +37,8 @@ use crate::msg::{
     TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK,
     WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU,
     WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG,
-    WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
+    WM_APP_SHOW_ABOUT, WM_APP_SHOW_ABOUT_CANOPY, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL,
+    WM_APP_SWITCHER_COMMIT,
     WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
     WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_SYSCTRL_UPDATED, WM_APP_SYSTRAY_UPDATED,
     WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
@@ -562,6 +563,13 @@ unsafe extern "system" fn core_wndproc(
             let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
             if let Some(cfg) = cfg {
                 about::show(&cfg, true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHOW_ABOUT_CANOPY => {
+            let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
+            if let Some(cfg) = cfg {
+                about::show_canopy(&cfg, true);
             }
             LRESULT(0)
         }

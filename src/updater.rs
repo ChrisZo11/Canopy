@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -21,11 +21,14 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, WM_CLOSE,
+};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/ChrisZo11/Canopy/releases/latest";
@@ -159,7 +162,7 @@ pub fn check_now(
         .spawn(move || {
             let _guard = BusyGuard;
             match fetch_latest_release() {
-                Ok(rel) => {
+                Ok(Some(rel)) => {
                     record_check_now();
                     if is_newer_version(CURRENT_VERSION, &rel.version) {
                         log::info!(
@@ -175,6 +178,11 @@ pub fn check_now(
                         log::info!("Canopy v{} is up to date (latest v{})", CURRENT_VERSION, rel.version);
                         set_status(UpdateStatus::UpToDate);
                     }
+                }
+                Ok(None) => {
+                    record_check_now();
+                    log::info!("Canopy v{CURRENT_VERSION} is up to date (no published release yet)");
+                    set_status(UpdateStatus::UpToDate);
                 }
                 Err(err) => {
                     if force {
@@ -230,11 +238,140 @@ impl Drop for BusyGuard {
     }
 }
 
-fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    let bytes = http_get_bytes(LATEST_RELEASE_URL, MAX_API_BYTES, |_, _| {})?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "GitHub API returned invalid UTF-8 response".to_string())?;
-    parse_github_release(&text)
+enum HttpError {
+    NotFound,
+    Other(String),
+}
+
+impl HttpError {
+    fn into_message(self) -> String {
+        match self {
+            HttpError::NotFound => "No published release found yet".to_string(),
+            HttpError::Other(msg) => msg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DialogKind {
+    Info,
+    AskUpdate,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckDialogContent {
+    pub heading: String,
+    pub body: String,
+    pub kind: DialogKind,
+}
+
+pub(crate) fn check_dialog_content(status: &UpdateStatus) -> Option<CheckDialogContent> {
+    match status {
+        UpdateStatus::UpToDate => Some(CheckDialogContent {
+            heading: "No Updates".to_string(),
+            body: "You are running the latest version".to_string(),
+            kind: DialogKind::Info,
+        }),
+        UpdateStatus::Available(rel) => Some(CheckDialogContent {
+            heading: format!("Canopy v{} is available", rel.version),
+            body: "Would you like to download and install this update now?".to_string(),
+            kind: DialogKind::AskUpdate,
+        }),
+        UpdateStatus::Error(err) => Some(CheckDialogContent {
+            heading: "Update Check Failed".to_string(),
+            body: err.clone(),
+            kind: DialogKind::Error,
+        }),
+        _ => None,
+    }
+}
+
+/// Shows a native Windows TaskDialog (falling back to `MessageBoxW`) for a completed
+/// manual update check. Returns `true` only when an update is available and the user clicked Yes.
+pub fn show_check_result_dialog(owner: HWND, status: &UpdateStatus) -> bool {
+    let Some(content) = check_dialog_content(status) else {
+        return false;
+    };
+
+    type TaskDialogFn = unsafe extern "system" fn(
+        HWND,
+        HINSTANCE,
+        PCWSTR,
+        PCWSTR,
+        PCWSTR,
+        i32,
+        PCWSTR,
+        *mut i32,
+    ) -> i32;
+
+    const TDCBF_OK_BUTTON: i32 = 0x0001;
+    const TDCBF_YES_BUTTON: i32 = 0x0002;
+    const TDCBF_NO_BUTTON: i32 = 0x0004;
+    const TD_ERROR_ICON: PCWSTR = PCWSTR((-2i16 as u16) as usize as *const u16);
+    const TD_INFORMATION_ICON: PCWSTR = PCWSTR((-3i16 as u16) as usize as *const u16);
+
+    let (buttons, icon, mb_flags) = match content.kind {
+        DialogKind::Info => (TDCBF_OK_BUTTON, TD_INFORMATION_ICON, MB_OK | MB_ICONINFORMATION),
+        DialogKind::AskUpdate => (
+            TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            TD_INFORMATION_ICON,
+            MB_YESNO | MB_ICONINFORMATION,
+        ),
+        DialogKind::Error => (TDCBF_OK_BUTTON, TD_ERROR_ICON, MB_OK | MB_ICONERROR),
+    };
+
+    let heading_w = to_wide_z(&content.heading);
+    let body_w = to_wide_z(&content.body);
+
+    // Load TaskDialog dynamically so test binaries without the ComCtl32 v6 manifest still launch.
+    let task_dialog_result = unsafe {
+        LoadLibraryW(w!("comctl32.dll")).ok().and_then(|hmod| {
+            let proc = GetProcAddress(hmod, s!("TaskDialog"));
+            let res = proc.map(|func| {
+                let td: TaskDialogFn = std::mem::transmute(func);
+                let mut pressed: i32 = 0;
+                let hr = td(
+                    owner,
+                    HINSTANCE::default(),
+                    w!("Canopy"),
+                    PCWSTR(heading_w.as_ptr()),
+                    PCWSTR(body_w.as_ptr()),
+                    buttons,
+                    icon,
+                    &mut pressed,
+                );
+                (hr, pressed)
+            });
+            let _ = FreeLibrary(hmod);
+            res
+        })
+    };
+
+    if let Some((hr, pressed)) = task_dialog_result {
+        if hr >= 0 {
+            return content.kind == DialogKind::AskUpdate && pressed == IDYES.0;
+        }
+    }
+
+    let combined = format!("{}\n\n{}", content.heading, content.body);
+    let combined_w = to_wide_z(&combined);
+    let resp = unsafe {
+        MessageBoxW(owner, PCWSTR(combined_w.as_ptr()), w!("Canopy"), mb_flags)
+    };
+    content.kind == DialogKind::AskUpdate && resp == IDYES
+}
+
+fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
+    match http_get_bytes(LATEST_RELEASE_URL, MAX_API_BYTES, |_, _| {}) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "GitHub API returned invalid UTF-8 response".to_string())?;
+            parse_github_release(&text).map(Some)
+        }
+        Err(HttpError::NotFound) => Ok(None),
+        Err(err) => Err(err.into_message()),
+    }
 }
 
 fn download_and_apply_blocking(
@@ -267,8 +404,9 @@ fn download_and_apply_blocking(
     }) {
         Ok(b) => b,
         Err(e) => {
-            log::warn!("Update download failed: {e}");
-            set_status(UpdateStatus::Error(format!("Download failed: {e}")));
+            let msg = e.into_message();
+            log::warn!("Update download failed: {msg}");
+            set_status(UpdateStatus::Error(format!("Download failed: {msg}")));
             return;
         }
     };
@@ -289,7 +427,8 @@ fn download_and_apply_blocking(
             Ok(b) => b,
             Err(e) => {
                 set_status(UpdateStatus::Error(format!(
-                    "Failed to download SHA256SUMS.txt: {e}"
+                    "Failed to download SHA256SUMS.txt: {}",
+                    e.into_message()
                 )));
                 return;
             }
@@ -523,11 +662,11 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn http_get_bytes<F>(url: &str, max_bytes: usize, mut on_progress: F) -> Result<Vec<u8>, String>
+fn http_get_bytes<F>(url: &str, max_bytes: usize, mut on_progress: F) -> Result<Vec<u8>, HttpError>
 where
     F: FnMut(u64, Option<u64>),
 {
-    let (host, port, path) = parse_https_url(url)?;
+    let (host, port, path) = parse_https_url(url).map_err(HttpError::Other)?;
     let ua = format!("Canopy/{CURRENT_VERSION}");
     let ua_w = to_wide_z(&ua);
     let host_w = to_wide_z(&host);
@@ -551,14 +690,14 @@ where
             );
         }
         if session_ptr.is_null() {
-            return Err("WinHttpOpen failed".to_string());
+            return Err(HttpError::Other("WinHttpOpen failed".to_string()));
         }
         let session = WinHttpHandle(session_ptr);
         let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
 
         let connect_ptr = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0);
         if connect_ptr.is_null() {
-            return Err(format!("Failed to connect to {host}"));
+            return Err(HttpError::Other(format!("Failed to connect to {host}")));
         }
         let connect = WinHttpHandle(connect_ptr);
 
@@ -572,7 +711,7 @@ where
             WINHTTP_FLAG_SECURE,
         );
         if req_ptr.is_null() {
-            return Err("WinHttpOpenRequest failed".to_string());
+            return Err(HttpError::Other("WinHttpOpenRequest failed".to_string()));
         }
         let req = WinHttpHandle(req_ptr);
 
@@ -587,9 +726,9 @@ where
             .encode_utf16()
             .collect();
         WinHttpSendRequest(req.0, Some(&headers_w), None, 0, 0, 0)
-            .map_err(|e| format!("Network request failed: {e}"))?;
+            .map_err(|e| HttpError::Other(format!("Network request failed: {e}")))?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
-            .map_err(|e| format!("Failed to receive HTTP response: {e}"))?;
+            .map_err(|e| HttpError::Other(format!("Failed to receive HTTP response: {e}")))?;
 
         let mut status_code: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -601,13 +740,17 @@ where
             &mut status_len,
             std::ptr::null_mut(),
         )
-        .map_err(|e| format!("Failed to read HTTP status: {e}"))?;
+        .map_err(|e| HttpError::Other(format!("Failed to read HTTP status: {e}")))?;
 
         match status_code {
             200 => {}
-            403 => return Err("GitHub API rate limit reached — try again later".to_string()),
-            404 => return Err("No published release found yet".to_string()),
-            other => return Err(format!("HTTP status {other}")),
+            403 => {
+                return Err(HttpError::Other(
+                    "GitHub API rate limit reached — try again later".to_string(),
+                ))
+            }
+            404 => return Err(HttpError::NotFound),
+            other => return Err(HttpError::Other(format!("HTTP status {other}"))),
         }
 
         let mut content_len: u32 = 0;
@@ -624,7 +767,9 @@ where
             && content_len > 0
         {
             if content_len as usize > max_bytes {
-                return Err("Response exceeds maximum allowed size".to_string());
+                return Err(HttpError::Other(
+                    "Response exceeds maximum allowed size".to_string(),
+                ));
             }
             Some(content_len as u64)
         } else {
@@ -636,7 +781,7 @@ where
         loop {
             let mut avail: u32 = 0;
             WinHttpQueryDataAvailable(req.0, &mut avail)
-                .map_err(|e| format!("Network read check failed: {e}"))?;
+                .map_err(|e| HttpError::Other(format!("Network read check failed: {e}")))?;
             if avail == 0 {
                 break;
             }
@@ -645,13 +790,15 @@ where
                 let to_read = remaining.min(buf.len()) as u32;
                 let mut read_now: u32 = 0;
                 WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_now)
-                    .map_err(|e| format!("Network read failed: {e}"))?;
+                    .map_err(|e| HttpError::Other(format!("Network read failed: {e}")))?;
                 if read_now == 0 {
                     break;
                 }
                 let n = read_now as usize;
                 if out.len() + n > max_bytes {
-                    return Err("Response exceeds maximum allowed size".to_string());
+                    return Err(HttpError::Other(
+                        "Response exceeds maximum allowed size".to_string(),
+                    ));
                 }
                 out.extend_from_slice(&buf[..n]);
                 remaining = remaining.saturating_sub(n);
@@ -994,5 +1141,45 @@ ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *canopy.exe\n";
 
         let draft = r#"{"tag_name":"v0.3.1","html_url":"https://github.com/ChrisZo11/Canopy/releases","draft":true,"assets":[]}"#;
         assert!(parse_github_release(draft).is_err());
+    }
+
+    #[test]
+    fn check_dialog_content_maps_terminal_statuses() {
+        assert_eq!(
+            check_dialog_content(&UpdateStatus::UpToDate),
+            Some(CheckDialogContent {
+                heading: "No Updates".to_string(),
+                body: "You are running the latest version".to_string(),
+                kind: DialogKind::Info,
+            })
+        );
+        let rel = ReleaseInfo {
+            version: "0.4.0".to_string(),
+            tag: "v0.4.0".to_string(),
+            html_url: "https://github.com/ChrisZo11/Canopy/releases/tag/v0.4.0".to_string(),
+            exe_url: "https://github.com/ChrisZo11/Canopy/releases/download/v0.4.0/canopy.exe"
+                .to_string(),
+            exe_size: None,
+            checksums_url: None,
+            notes: String::new(),
+        };
+        assert_eq!(
+            check_dialog_content(&UpdateStatus::Available(rel)),
+            Some(CheckDialogContent {
+                heading: "Canopy v0.4.0 is available".to_string(),
+                body: "Would you like to download and install this update now?".to_string(),
+                kind: DialogKind::AskUpdate,
+            })
+        );
+        assert_eq!(
+            check_dialog_content(&UpdateStatus::Error("Offline".to_string())),
+            Some(CheckDialogContent {
+                heading: "Update Check Failed".to_string(),
+                body: "Offline".to_string(),
+                kind: DialogKind::Error,
+            })
+        );
+        assert_eq!(check_dialog_content(&UpdateStatus::Checking), None);
+        assert_eq!(check_dialog_content(&UpdateStatus::Idle), None);
     }
 }

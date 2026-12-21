@@ -22,6 +22,7 @@ pub const WM_APP_OPEN_MENUBAR_MENU: u32 = WM_APP_BASE + 20;
 pub const WM_APP_OPEN_APP_SUBMENU: u32 = WM_APP_BASE + 21;
 pub const WM_APP_SYSTRAY_UPDATED: u32 = WM_APP_BASE + 22;
 pub const WM_APP_CHECK_UPDATE: u32 = WM_APP_BASE + 23;
+pub const WM_APP_SHOW_ABOUT_CANOPY: u32 = WM_APP_BASE + 24;
 
 pub const TIMER_CONFIG_POLL: usize = 1;
 pub const TIMER_TASKBAR_RESHOW: usize = 2;

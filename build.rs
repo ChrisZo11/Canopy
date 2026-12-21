@@ -5,6 +5,16 @@ use std::path::PathBuf;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
+
+const COMCTL6_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>"#;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/canopy.ico");
@@ -67,6 +77,7 @@ fn main() {
         }
         write_res_entry(&mut res, RT_GROUP_ICON, 1, &grp);
         write_res_entry(&mut res, RT_VERSION, 1, &ver_res);
+        write_res_entry(&mut res, RT_MANIFEST, 1, COMCTL6_MANIFEST.as_bytes());
 
         let res_path = out_dir.join("canopy.res");
         fs::write(&res_path, &res)
@@ -90,6 +101,7 @@ fn main() {
             (RT_ICON, icon_leaves),
             (RT_GROUP_ICON, vec![(1, grp.as_slice())]),
             (RT_VERSION, vec![(1, ver_res.as_slice())]),
+            (RT_MANIFEST, vec![(1, COMCTL6_MANIFEST.as_bytes())]),
         ];
         let obj = build_coff_rsrc_object(machine, reloc_type, &groups);
         let obj_path = out_dir.join("canopy_rsrc.o");
