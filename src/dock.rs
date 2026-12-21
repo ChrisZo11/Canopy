@@ -32,11 +32,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow, IsIconic,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx, HWND_TOPMOST,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx,
+    HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
 
 #[derive(Clone)]
@@ -122,6 +123,7 @@ struct DockState {
     needs_render: bool,
     suppress_next_rbuttonup: bool,
     lnk_cache: HashMap<String, String>,
+    fullscreen_lowered: bool,
 }
 
 thread_local! {
@@ -217,6 +219,7 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         needs_render: false,
         suppress_next_rbuttonup: false,
         lnk_cache: HashMap::new(),
+        fullscreen_lowered: false,
     };
 
     let _ = state.relayout(None);
@@ -268,6 +271,33 @@ pub fn update_appbar_pos() {
     });
     if let Some((hwnd, rc)) = params {
         taskbar::position_appbar(hwnd, ABE_BOTTOM, rc);
+    }
+}
+
+pub fn set_fullscreen_lowered(lowered: bool) {
+    let hwnd = DOCK.with(|d| {
+        let Ok(mut guard) = d.try_borrow_mut() else {
+            return None;
+        };
+        let s = guard.as_mut()?;
+        if s.fullscreen_lowered == lowered {
+            return None;
+        }
+        s.fullscreen_lowered = lowered;
+        Some(s.win.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                if lowered { HWND_BOTTOM } else { HWND_TOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            );
+        }
     }
 }
 
@@ -1819,7 +1849,8 @@ unsafe extern "system" fn dock_wndproc(
                 update_appbar_pos();
             } else if code == ABN_FULLSCREENAPP {
                 let is_fs = lparam.0 != 0;
-                let _ = ShowWindow(hwnd, if is_fs { SW_HIDE } else { SW_SHOWNA });
+                set_fullscreen_lowered(is_fs);
+                tracker::schedule_fullscreen_sync(150);
             }
             LRESULT(0)
         }

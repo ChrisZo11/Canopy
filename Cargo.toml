@@ -1,6 +1,6 @@
 [package]
 name = "canopy"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Canopy — a lightweight, native clear-glass desktop overlay for Windows 11, written in Rust on Win32"
 license = "MIT"

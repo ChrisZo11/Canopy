@@ -2,6 +2,12 @@
 
 All notable changes to Canopy will be documented in this file.
 
+## [0.3.1] - 2026-12-22
+
+### Changed & Fixed
+- **Fullscreen Z-Order & Overlay Visibility (`src/menubar.rs`, `src/dock.rs`, `src/tracker.rs`, `src/main.rs`, `src/msg.rs`):** Replaced `SW_HIDE`/`SW_SHOWNA` in `ABN_FULLSCREENAPP` with Z-order lowering (`HWND_BOTTOM` / `HWND_TOPMOST` via `set_fullscreen_lowered`), added direct primary-monitor fullscreen bounds detection (`is_primary_monitor_fullscreen` / `rect_covers_monitor` using `DWMWA_EXTENDED_FRAME_BOUNDS`), hooked `EVENT_OBJECT_LOCATIONCHANGE`, and added `TIMER_FULLSCREEN_SYNC` reconciliation so the Menu Bar and Dock recover reliably when exiting borderless or fullscreen apps.
+- **Canopy Launcher UX & Rendering Performance (`src/launcher_ui.rs`):** Fixed slider track hit-rect horizontal offset (`offset_hit_rect`), added VSync-synchronized smooth slider dragging with live Dock preview and snap-on-release config commit, refined track/knob visuals, removed `×`/`−` hover glyphs from the top-left window control buttons in favor of subtle hover/press color feedback, reused pixmap buffers with cached logo and pinned-app icons, switched manual blitting to `Pixmap::draw_pixmap`, and added smooth wheel scrolling, draggable scrollbar, animated toggle switches, full header drag area, and click-on-release capture handling.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

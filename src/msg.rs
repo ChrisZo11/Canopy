@@ -29,6 +29,7 @@ pub const TIMER_TRACKER_COALESCE: usize = 3;
 pub const TIMER_TASKBAR_GUARD: usize = 4;
 pub const TIMER_DEMO: usize = 5;
 pub const TIMER_UPDATE_CHECK: usize = 6;
+pub const TIMER_FULLSCREEN_SYNC: usize = 7;
 
 pub const HOTKEY_EMERGENCY_QUIT: i32 = 1;
 

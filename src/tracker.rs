@@ -1,5 +1,5 @@
 use crate::msg::{
-    TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED,
+    TIMER_FULLSCREEN_SYNC, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, WM_APP_FOREGROUND_CHANGED,
 };
 use crate::taskbar;
 use std::cell::RefCell;
@@ -10,8 +10,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -31,12 +33,13 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     PostMessageW, SetTimer, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE,
-    GW_OWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WS_EX_TOOLWINDOW,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
@@ -97,6 +100,98 @@ pub fn update_fullscreen_state() {
     }
 }
 
+pub fn rect_covers_monitor(win_rc: RECT, mon_rc: RECT) -> bool {
+    const TOLERANCE: i32 = 1;
+    win_rc.left <= mon_rc.left + TOLERANCE
+        && win_rc.top <= mon_rc.top + TOLERANCE
+        && win_rc.right >= mon_rc.right - TOLERANCE
+        && win_rc.bottom >= mon_rc.bottom - TOLERANCE
+}
+
+pub fn is_primary_monitor_fullscreen() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == OUR_PID.load(Ordering::Acquire) {
+            return false;
+        }
+
+        let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+            return false;
+        }
+
+        let cls = get_class_name(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+
+        if taskbar::is_start_or_search_foreground() {
+            return false;
+        }
+
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            fg,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+
+        let mut win_rc = RECT::default();
+        let got_dwm = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut win_rc as *mut RECT as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+
+        let (mon_left, mon_top, mon_w, mon_h, _) = crate::gfx::layered::primary_monitor_info();
+        let mon_rc = RECT {
+            left: mon_left,
+            top: mon_top,
+            right: mon_left + mon_w,
+            bottom: mon_top + mon_h,
+        };
+        rect_covers_monitor(win_rc, mon_rc)
+    }
+}
+
+pub fn schedule_fullscreen_sync(delay_ms: u32) {
+    let core_raw = CORE_HWND.load(Ordering::Acquire);
+    if core_raw != 0 {
+        unsafe {
+            let _ = SetTimer(
+                HWND(core_raw as *mut core::ffi::c_void),
+                TIMER_FULLSCREEN_SYNC,
+                delay_ms,
+                None,
+            );
+        }
+    }
+}
+
 pub fn install_hooks(core_hwnd: HWND) {
     CORE_HWND.store(core_hwnd.0 as isize, Ordering::SeqCst);
     OUR_PID.store(unsafe { GetCurrentProcessId() }, Ordering::SeqCst);
@@ -108,6 +203,7 @@ pub fn install_hooks(core_hwnd: HWND) {
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
 
@@ -163,6 +259,17 @@ unsafe extern "system" fn win_event_proc(
 
     if event == EVENT_OBJECT_SHOW && taskbar::is_hide_enabled() && taskbar::is_taskbar_hwnd(hwnd) {
         let _ = SetTimer(core, TIMER_TASKBAR_RESHOW, 250, None);
+        return;
+    }
+
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if hwnd == GetForegroundWindow() {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != OUR_PID.load(Ordering::Acquire) {
+                let _ = SetTimer(core, TIMER_FULLSCREEN_SYNC, 80, None);
+            }
+        }
         return;
     }
 
@@ -535,5 +642,37 @@ fn exe_file_description(exe: &str) -> Option<String> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn rect_covers_monitor_cases() {
+        let mon = r(0, 0, 1920, 1080);
+
+        // Exact full monitor
+        assert!(rect_covers_monitor(r(0, 0, 1920, 1080), mon));
+        // 1px inset border still counts as covering
+        assert!(rect_covers_monitor(r(1, 1, 1919, 1079), mon));
+        // Multi-monitor spanning window covering primary
+        assert!(rect_covers_monitor(r(-100, 0, 2560, 1080), mon));
+        // Work-area maximized (below menu bar, above dock)
+        assert!(!rect_covers_monitor(r(0, 28, 1920, 986), mon));
+        // Fullscreen on secondary monitor
+        assert!(!rect_covers_monitor(r(1920, 0, 3840, 1080), mon));
+        // Normal windowed rect
+        assert!(!rect_covers_monitor(r(120, 80, 1400, 900), mon));
     }
 }

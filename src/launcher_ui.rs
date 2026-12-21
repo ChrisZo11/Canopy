@@ -1,4 +1,5 @@
 use crate::config::{self, Config, DockConfig};
+use crate::frameclock;
 use crate::gfx::icons::{
     clear_cache, downsample_pixmap_area, get_custom_icon, get_icon, windows_apps_aumid_for_path,
 };
@@ -8,17 +9,18 @@ use crate::gfx::shapes::{
 };
 use crate::gfx::text::{draw_text, fit_ellipsis, line_metrics, measure, FontKind};
 use crate::menubar;
-use crate::msg::{WM_APP_CHECK_UPDATE, WM_APP_QUIT, WM_APP_RELOAD_CONFIG};
+use crate::msg::{WM_APP_CHECK_UPDATE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_RELOAD_CONFIG};
 use crate::startup;
 use crate::taskbar;
 use crate::theme::{self, Palette};
 use crate::updater::{self, UpdateStatus};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, PathBuilder, Pixmap};
+use tiny_skia::{BlendMode, Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -47,8 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HTCLIENT, IDC_ARROW,
     IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    SW_SHOWNORMAL, WM_CAPTURECHANGED, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -251,6 +253,61 @@ pub fn quantize_menubar_height(t: f32) -> i32 {
     (22.0 + t * (36.0 - 22.0)).round().clamp(22.0, 36.0) as i32
 }
 
+pub fn icon_size_to_frac(px: i32) -> f32 {
+    ((px as f32 - 36.0) / (80.0 - 36.0)).clamp(0.0, 1.0)
+}
+
+pub fn magnify_to_frac(mag: f32) -> f32 {
+    ((mag - 1.0) / (2.25 - 1.0)).clamp(0.0, 1.0)
+}
+
+pub fn menubar_height_to_frac(h: i32) -> f32 {
+    ((h as f32 - 22.0) / (36.0 - 22.0)).clamp(0.0, 1.0)
+}
+
+pub fn exp_smooth(cur: &mut f32, target: f32, rate: f32, dt: f32, snap_eps: f32) -> bool {
+    let diff = target - *cur;
+    if diff.abs() <= snap_eps {
+        *cur = target;
+        return false;
+    }
+    let alpha = 1.0 - (-rate * dt).exp();
+    *cur += diff * alpha;
+    if (target - *cur).abs() <= snap_eps {
+        *cur = target;
+        return false;
+    }
+    true
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::from_rgba(
+        a.red() + (b.red() - a.red()) * t,
+        a.green() + (b.green() - a.green()) * t,
+        a.blue() + (b.blue() - a.blue()) * t,
+        a.alpha() + (b.alpha() - a.alpha()) * t,
+    )
+    .unwrap_or(b)
+}
+
+fn offset_hit_rect(mut hr: HitRect, rx: f32, view_y: f32, view_h: f32) -> Option<HitRect> {
+    hr.x0 += rx;
+    hr.x1 += rx;
+    hr.y0 += view_y;
+    hr.y1 += view_y;
+    if let Action::SetSlider(kind, tx0, tx1) = hr.action {
+        hr.action = Action::SetSlider(kind, tx0 + rx, tx1 + rx);
+    }
+    if hr.y1 > view_y && hr.y0 < view_y + view_h {
+        hr.y0 = hr.y0.max(view_y);
+        hr.y1 = hr.y1.min(view_y + view_h);
+        Some(hr)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State & Theme
 // ---------------------------------------------------------------------------
@@ -301,6 +358,137 @@ enum SliderKind {
     MenuBarHeight,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ToggleKey {
+    Startup,
+    HideTaskbar,
+    MenuBarEnabled,
+    MenuBarTransparent,
+    Wifi,
+    Battery,
+    AppTray,
+    Volume,
+    Bluetooth,
+    Switcher,
+    AutoCheckUpdates,
+    AutoInstallUpdates,
+}
+
+impl ToggleKey {
+    const ALL: [ToggleKey; 12] = [
+        ToggleKey::Startup,
+        ToggleKey::HideTaskbar,
+        ToggleKey::MenuBarEnabled,
+        ToggleKey::MenuBarTransparent,
+        ToggleKey::Wifi,
+        ToggleKey::Battery,
+        ToggleKey::AppTray,
+        ToggleKey::Volume,
+        ToggleKey::Bluetooth,
+        ToggleKey::Switcher,
+        ToggleKey::AutoCheckUpdates,
+        ToggleKey::AutoInstallUpdates,
+    ];
+}
+
+#[derive(Clone, Copy)]
+struct SliderDrag {
+    kind: SliderKind,
+    x0: f32,
+    x1: f32,
+    raw_t: f32,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    track_y0: f32,
+    track_h: f32,
+    thumb_h: f32,
+    grab_offset_y: f32,
+}
+
+struct SliderVisuals {
+    icon_display: f32,
+    icon_target: f32,
+    mag_display: f32,
+    mag_target: f32,
+    menubar_display: f32,
+    menubar_target: f32,
+}
+
+impl SliderVisuals {
+    fn from_cfg(cfg: &Config) -> Self {
+        let icon = icon_size_to_frac(cfg.dock.icon_size);
+        let mag = magnify_to_frac(cfg.dock.magnify);
+        let mb = menubar_height_to_frac(cfg.menu_bar.height);
+        Self {
+            icon_display: icon,
+            icon_target: icon,
+            mag_display: mag,
+            mag_target: mag,
+            menubar_display: mb,
+            menubar_target: mb,
+        }
+    }
+
+    fn display(&self, kind: SliderKind) -> f32 {
+        match kind {
+            SliderKind::DockIconSize => self.icon_display,
+            SliderKind::DockMagnify => self.mag_display,
+            SliderKind::MenuBarHeight => self.menubar_display,
+        }
+    }
+
+    fn set_target(&mut self, kind: SliderKind, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        match kind {
+            SliderKind::DockIconSize => self.icon_target = t,
+            SliderKind::DockMagnify => self.mag_target = t,
+            SliderKind::MenuBarHeight => self.menubar_target = t,
+        }
+    }
+
+    fn set_immediate(&mut self, kind: SliderKind, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        match kind {
+            SliderKind::DockIconSize => {
+                self.icon_display = t;
+                self.icon_target = t;
+            }
+            SliderKind::DockMagnify => {
+                self.mag_display = t;
+                self.mag_target = t;
+            }
+            SliderKind::MenuBarHeight => {
+                self.menubar_display = t;
+                self.menubar_target = t;
+            }
+        }
+    }
+
+    fn sync_targets_from_cfg(&mut self, cfg: &Config) {
+        self.icon_target = icon_size_to_frac(cfg.dock.icon_size);
+        self.mag_target = magnify_to_frac(cfg.dock.magnify);
+        self.menubar_target = menubar_height_to_frac(cfg.menu_bar.height);
+    }
+
+    fn step(&mut self, dt: f32) -> (bool, bool) {
+        let icon_before = self.icon_display;
+        let mag_before = self.mag_display;
+        let mb_before = self.menubar_display;
+
+        let a1 = exp_smooth(&mut self.icon_display, self.icon_target, 24.0, dt, 0.0008);
+        let a2 = exp_smooth(&mut self.mag_display, self.mag_target, 24.0, dt, 0.0008);
+        let a3 = exp_smooth(&mut self.menubar_display, self.menubar_target, 24.0, dt, 0.0008);
+
+        let changed = (self.icon_display - icon_before).abs() > 1e-6
+            || (self.mag_display - mag_before).abs() > 1e-6
+            || (self.menubar_display - mb_before).abs() > 1e-6;
+        (changed, a1 || a2 || a3)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     CloseWin,
@@ -313,6 +501,7 @@ enum Action {
     ToggleHideTaskbar,
     SetTheme(ThemeChoice),
     SetSlider(SliderKind, f32, f32),
+    DragScrollbar,
     AddPinnedApp,
     ResetDefaultPins,
     MovePinUp(usize),
@@ -490,18 +679,33 @@ struct LauncherState {
 
     tab: Tab,
     scroll_y: f32,
+    target_scroll_y: f32,
     max_scroll: f32,
 
     hits: Vec<HitRect>,
     hovered_id: Option<u32>,
     pressed_id: Option<u32>,
+    pressed_action: Option<Action>,
+    last_mouse: Option<(f32, f32)>,
     tracking_leave: bool,
 
     dragging_window: bool,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
 
-    dragging_slider: Option<(SliderKind, f32, f32)>,
+    dragging_slider: Option<SliderDrag>,
+    dragging_scrollbar: Option<ScrollbarDrag>,
+    scrollbar_geom: Option<(f32, f32, f32, f32)>,
+
+    sliders: SliderVisuals,
+    toggle_anim: HashMap<ToggleKey, f32>,
+    needs_render: bool,
+    last_frame: Instant,
+
+    frame_pm: Option<Pixmap>,
+    content_pm: Option<Pixmap>,
+    logo_cache: Option<(u32, Pixmap)>,
+    pin_icon_cache: HashMap<String, Pixmap>,
 
     toast_text: Option<(String, bool)>,
     toast_until: Option<Instant>,
@@ -597,6 +801,9 @@ fn run_with_options(open_updates_tab: bool) {
 
     let hwnd = win.hwnd;
     let cfg = config::load_or_create();
+    let run_on_startup = startup::is_enabled();
+    let sliders = SliderVisuals::from_cfg(&cfg);
+    let toggle_anim = init_toggle_anim(&cfg, run_on_startup);
     let auto_check_updates = cfg.updates.auto_check;
     let auto_install_updates = cfg.updates.auto_install;
     let mut state = LauncherState {
@@ -610,20 +817,33 @@ fn run_with_options(open_updates_tab: bool) {
         card_h_dip,
         pad_px,
         cfg,
-        run_on_startup: startup::is_enabled(),
+        run_on_startup,
         shell_running: is_shell_running(),
         restart_pending_until: None,
         tab: if open_updates_tab { Tab::System } else { Tab::General },
         scroll_y: 0.0,
+        target_scroll_y: 0.0,
         max_scroll: 0.0,
         hits: Vec::new(),
         hovered_id: None,
         pressed_id: None,
+        pressed_action: None,
+        last_mouse: None,
         tracking_leave: false,
         dragging_window: false,
         drag_start_cursor: POINT::default(),
         drag_start_win: POINT::default(),
         dragging_slider: None,
+        dragging_scrollbar: None,
+        scrollbar_geom: None,
+        sliders,
+        toggle_anim,
+        needs_render: false,
+        last_frame: Instant::now(),
+        frame_pm: None,
+        content_pm: None,
+        logo_cache: None,
+        pin_icon_cache: HashMap::new(),
         toast_text: None,
         toast_until: None,
         confirm_reset_until: None,
@@ -634,6 +854,7 @@ fn run_with_options(open_updates_tab: bool) {
     LAUNCHER.with(|l| {
         *l.borrow_mut() = Some(state);
     });
+    frameclock::start(hwnd);
 
     if open_updates_tab {
         updater::check_now(true, false, true, Some(hwnd.0 as isize));
@@ -658,6 +879,7 @@ fn run_with_options(open_updates_tab: bool) {
         CoUninitialize();
     }
 
+    frameclock::stop();
     LAUNCHER.with(|l| {
         *l.borrow_mut() = None;
     });
@@ -668,7 +890,112 @@ fn run_with_options(open_updates_tab: bool) {
 // State mutations & actions
 // ---------------------------------------------------------------------------
 
+fn toggle_state_from(cfg: &Config, run_on_startup: bool, key: ToggleKey) -> bool {
+    match key {
+        ToggleKey::Startup => run_on_startup,
+        ToggleKey::HideTaskbar => cfg.hide_taskbar,
+        ToggleKey::MenuBarEnabled => cfg.menu_bar.enabled,
+        ToggleKey::MenuBarTransparent => cfg.menu_bar.transparent,
+        ToggleKey::Wifi => cfg.menu_bar.show_wifi,
+        ToggleKey::Battery => cfg.menu_bar.show_battery,
+        ToggleKey::AppTray => cfg.menu_bar.show_app_tray,
+        ToggleKey::Volume => cfg.menu_bar.show_volume,
+        ToggleKey::Bluetooth => cfg.menu_bar.show_bluetooth,
+        ToggleKey::Switcher => cfg.switcher.enabled,
+        ToggleKey::AutoCheckUpdates => cfg.updates.auto_check,
+        ToggleKey::AutoInstallUpdates => cfg.updates.auto_install,
+    }
+}
+
+fn init_toggle_anim(cfg: &Config, run_on_startup: bool) -> HashMap<ToggleKey, f32> {
+    let mut map = HashMap::with_capacity(ToggleKey::ALL.len());
+    for key in ToggleKey::ALL {
+        let v = if toggle_state_from(cfg, run_on_startup, key) {
+            1.0
+        } else {
+            0.0
+        };
+        map.insert(key, v);
+    }
+    map
+}
+
 impl LauncherState {
+    fn request_anim(&mut self) {
+        self.needs_render = true;
+        frameclock::set_animating(true);
+    }
+
+    fn step_animations(&mut self, dt: f32) -> (bool, bool, bool) {
+        let (sliders_changed, sliders_anim) = self.sliders.step(dt);
+
+        let scroll_before = self.scroll_y;
+        let scroll_anim = exp_smooth(&mut self.scroll_y, self.target_scroll_y, 18.0, dt, 0.35);
+        let scroll_changed = (self.scroll_y - scroll_before).abs() > 1e-4;
+
+        let mut toggles_changed = false;
+        let mut toggles_anim = false;
+        for key in ToggleKey::ALL {
+            let target = if toggle_state_from(&self.cfg, self.run_on_startup, key) {
+                1.0
+            } else {
+                0.0
+            };
+            let entry = self.toggle_anim.entry(key).or_insert(target);
+            let before = *entry;
+            if exp_smooth(entry, target, 22.0, dt, 0.005) {
+                toggles_anim = true;
+            }
+            if (*entry - before).abs() > 1e-5 {
+                toggles_changed = true;
+            }
+        }
+
+        let any_changed = sliders_changed || scroll_changed || toggles_changed;
+        let still_anim = sliders_anim || scroll_anim || toggles_anim;
+        (any_changed, scroll_changed, still_anim)
+    }
+
+    fn sync_hover_at_last_mouse(&mut self) {
+        if let Some((mx, my)) = self.last_mouse {
+            let new_hov = self
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.contains(mx, my))
+                .map(|h| h.id);
+            if new_hov != self.hovered_id {
+                self.hovered_id = new_hov;
+                self.render();
+            }
+        }
+    }
+
+    fn apply_scrollbar_at(&mut self, drag: ScrollbarDrag, mouse_y: f32) -> bool {
+        if self.max_scroll <= 0.0 {
+            return false;
+        }
+        let travel = (drag.track_h - drag.thumb_h).max(1.0);
+        let frac = ((mouse_y - drag.grab_offset_y - drag.track_y0) / travel).clamp(0.0, 1.0);
+        let next = frac * self.max_scroll;
+        let changed = (next - self.scroll_y).abs() > 0.2;
+        self.scroll_y = next;
+        self.target_scroll_y = next;
+        changed
+    }
+
+    fn finish_slider_drag(&mut self) -> bool {
+        let Some(drag) = self.dragging_slider.take() else {
+            return false;
+        };
+        self.sliders.sync_targets_from_cfg(&self.cfg);
+        if drag.dirty {
+            self.save_and_apply("Saved & applied");
+        }
+        self.request_anim();
+        true
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast_text = Some((msg.into(), is_error));
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
@@ -691,9 +1018,8 @@ impl LauncherState {
         }
     }
 
-    fn apply_slider_at(&mut self, kind: SliderKind, x0: f32, x1: f32, mouse_x: f32) -> bool {
-        let w = (x1 - x0).max(1.0);
-        let t = ((mouse_x - x0) / w).clamp(0.0, 1.0);
+    fn apply_slider_t(&mut self, kind: SliderKind, t: f32) -> bool {
+        let t = t.clamp(0.0, 1.0);
         match kind {
             SliderKind::DockIconSize => {
                 let next = quantize_icon_size(t);
@@ -724,14 +1050,23 @@ impl LauncherState {
         match action {
             Action::CloseWin => unsafe {
                 let _ = DestroyWindow(self.win.hwnd);
+                return;
             },
-            Action::MinWin => unsafe {
-                let _ = ShowWindow(self.win.hwnd, SW_MINIMIZE);
-            },
+            Action::MinWin => {
+                self.hovered_id = None;
+                self.pressed_id = None;
+                self.pressed_action = None;
+                self.render();
+                unsafe {
+                    let _ = ShowWindow(self.win.hwnd, SW_MINIMIZE);
+                }
+                return;
+            }
             Action::SelectTab(tab) => {
                 if self.tab != tab {
                     self.tab = tab;
                     self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                     self.confirm_reset_until = None;
                 }
             }
@@ -768,6 +1103,7 @@ impl LauncherState {
                         } else {
                             self.set_toast("Run on startup disabled", false);
                         }
+                        self.request_anim();
                     }
                     Err(e) => self.set_toast(e, true),
                 }
@@ -775,17 +1111,27 @@ impl LauncherState {
             Action::ToggleHideTaskbar => {
                 self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::SetTheme(choice) => {
                 self.cfg.theme = choice.as_str().to_string();
                 self.save_and_apply("Theme updated");
             }
             Action::SetSlider(kind, x0, x1) => {
-                if self.apply_slider_at(kind, x0, x1, mouse_x) {
-                    self.save_and_apply("Saved & applied");
-                }
-                self.dragging_slider = Some((kind, x0, x1));
+                let w = (x1 - x0).max(1.0);
+                let raw_t = ((mouse_x - x0) / w).clamp(0.0, 1.0);
+                let dirty = self.apply_slider_t(kind, raw_t);
+                self.sliders.set_target(kind, raw_t);
+                self.dragging_slider = Some(SliderDrag {
+                    kind,
+                    x0,
+                    x1,
+                    raw_t,
+                    dirty,
+                });
+                self.request_anim();
             }
+            Action::DragScrollbar => {}
             Action::AddPinnedApp => {
                 if let Some(raw_path) = pick_app_file(self.win.hwnd) {
                     let path = windows_apps_aumid_for_path(&raw_path).unwrap_or(raw_path);
@@ -839,6 +1185,7 @@ impl LauncherState {
                     if let Some(img_path) = pick_icon_file(self.win.hwnd) {
                         self.cfg.dock.set_custom_icon(&entry, img_path);
                         clear_cache();
+                        self.pin_icon_cache.clear();
                         self.save_and_apply("Custom icon updated");
                     }
                 }
@@ -847,6 +1194,7 @@ impl LauncherState {
                 if let Some(entry) = self.cfg.dock.pinned.get(idx).cloned() {
                     if self.cfg.dock.clear_custom_icon(&entry) {
                         clear_cache();
+                        self.pin_icon_cache.clear();
                         self.save_and_apply("Default icon restored");
                     }
                 }
@@ -854,10 +1202,12 @@ impl LauncherState {
             Action::ToggleMenuBarEnabled => {
                 self.cfg.menu_bar.enabled = !self.cfg.menu_bar.enabled;
                 self.save_and_apply("Menu bar updated");
+                self.request_anim();
             }
             Action::ToggleMenuBarTransparent => {
                 self.cfg.menu_bar.transparent = !self.cfg.menu_bar.transparent;
                 self.save_and_apply("Menu bar updated");
+                self.request_anim();
             }
             Action::SetClockFormat(idx) => {
                 if let Some((fmt, _)) = CLOCK_PRESETS.get(idx) {
@@ -868,22 +1218,27 @@ impl LauncherState {
             Action::ToggleWifi => {
                 self.cfg.menu_bar.show_wifi = !self.cfg.menu_bar.show_wifi;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::ToggleBattery => {
                 self.cfg.menu_bar.show_battery = !self.cfg.menu_bar.show_battery;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::ToggleAppTray => {
                 self.cfg.menu_bar.show_app_tray = !self.cfg.menu_bar.show_app_tray;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::ToggleVolume => {
                 self.cfg.menu_bar.show_volume = !self.cfg.menu_bar.show_volume;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::ToggleBluetooth => {
                 self.cfg.menu_bar.show_bluetooth = !self.cfg.menu_bar.show_bluetooth;
                 self.save_and_apply("Saved & applied");
+                self.request_anim();
             }
             Action::SetSpotlightHotkey(idx) => {
                 let choices = ["Alt+Space", "Win+Space", "Ctrl+Space"];
@@ -903,6 +1258,7 @@ impl LauncherState {
             Action::ToggleSwitcher => {
                 self.cfg.switcher.enabled = !self.cfg.switcher.enabled;
                 self.save_and_apply("Switcher updated");
+                self.request_anim();
             }
             Action::RestoreTaskbar => {
                 let restored = taskbar::restore_from_runtime_file();
@@ -943,7 +1299,12 @@ impl LauncherState {
                     self.confirm_reset_until = None;
                     self.cfg = Config::default();
                     self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
+                    clear_cache();
+                    self.pin_icon_cache.clear();
+                    self.sliders.sync_targets_from_cfg(&self.cfg);
                     self.save_and_apply("Reset to defaults");
+                    self.request_anim();
                 }
             }
             Action::CheckForUpdates => {
@@ -964,14 +1325,17 @@ impl LauncherState {
             Action::ToggleAutoCheckUpdates => {
                 self.cfg.updates.auto_check = !self.cfg.updates.auto_check;
                 self.save_and_apply("Update settings saved");
+                self.request_anim();
             }
             Action::ToggleAutoInstallUpdates => {
                 self.cfg.updates.auto_install = !self.cfg.updates.auto_install;
                 self.save_and_apply("Update settings saved");
+                self.request_anim();
             }
             Action::JumpToUpdates => {
                 self.tab = Tab::System;
                 self.scroll_y = 0.0;
+                self.target_scroll_y = 0.0;
                 self.confirm_reset_until = None;
             }
         }
@@ -1024,6 +1388,8 @@ impl LauncherState {
         if self.dragging_slider.is_none() {
             if let Some(new_cfg) = config::poll_reload() {
                 self.cfg = new_cfg;
+                self.sliders.sync_targets_from_cfg(&self.cfg);
+                self.request_anim();
                 dirty = true;
             }
         }
@@ -1031,6 +1397,7 @@ impl LauncherState {
         let startup_now = startup::is_enabled();
         if startup_now != self.run_on_startup {
             self.run_on_startup = startup_now;
+            self.request_anim();
             dirty = true;
         }
 
@@ -1116,7 +1483,7 @@ impl LauncherState {
     fn push_hit(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, action: Action) -> BtnInteraction {
         let id = self.hits.len() as u32 + 1;
         let hovered = self.hovered_id == Some(id);
-        let pressed = self.pressed_id == Some(id);
+        let pressed = self.pressed_id == Some(id) && hovered;
         self.hits.push(HitRect {
             x0,
             y0,
@@ -1129,13 +1496,21 @@ impl LauncherState {
     }
 
     fn render(&mut self) {
+        self.needs_render = false;
         let w = self.win_w.max(1) as u32;
         let h = self.win_h.max(1) as u32;
-        let Some(mut pm) = Pixmap::new(w, h) else {
+        let Some(mut pm) = self
+            .frame_pm
+            .take()
+            .filter(|p| p.width() == w && p.height() == h)
+            .or_else(|| Pixmap::new(w, h))
+        else {
             return;
         };
+        pm.fill(Color::TRANSPARENT);
 
         self.hits.clear();
+        self.scrollbar_geom = None;
         let s = self.scale;
         let pad = self.pad_px;
         let cw = self.card_w_dip * s;
@@ -1171,17 +1546,41 @@ impl LauncherState {
 
         let vw_u = rw.ceil().max(1.0) as u32;
         let vh_u = view_h.ceil().max(1.0) as u32;
-        if let Some(mut content_pm) = Pixmap::new(vw_u, vh_u) {
+        if let Some(mut content_pm) = self
+            .content_pm
+            .take()
+            .filter(|p| p.width() == vw_u && p.height() == vh_u)
+            .or_else(|| Pixmap::new(vw_u, vh_u))
+        {
+            content_pm.fill(Color::TRANSPARENT);
+            let mut pin_icon_cache = std::mem::take(&mut self.pin_icon_cache);
             let mut inner_hits = Vec::new();
-            let mut total_h = self.draw_tab_content(&mut content_pm, rw, view_h, &c, &mut inner_hits);
+            let mut total_h = self.draw_tab_content(
+                &mut content_pm,
+                rw,
+                view_h,
+                &c,
+                &mut inner_hits,
+                &mut pin_icon_cache,
+            );
             self.max_scroll = (total_h - view_h).max(0.0);
+            self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll);
             if self.scroll_y > self.max_scroll || self.scroll_y < 0.0 {
                 self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
                 content_pm.fill(Color::TRANSPARENT);
                 inner_hits.clear();
-                total_h = self.draw_tab_content(&mut content_pm, rw, view_h, &c, &mut inner_hits);
+                total_h = self.draw_tab_content(
+                    &mut content_pm,
+                    rw,
+                    view_h,
+                    &c,
+                    &mut inner_hits,
+                    &mut pin_icon_cache,
+                );
                 self.max_scroll = (total_h - view_h).max(0.0);
+                self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll);
             }
+            self.pin_icon_cache = pin_icon_cache;
 
             // Smooth top/bottom scroll fades so overflowing cards never clip harshly
             if self.scroll_y > 1.0 {
@@ -1194,35 +1593,73 @@ impl LauncherState {
                 paint_vertical_fade(&mut content_pm, c.content_bg, y0, fade_h, false);
             }
 
-            // Thin scrollbar pill
+            let mut sb_pending: Option<(f32, f32, f32, f32, f32, f32)> = None;
             if self.max_scroll > 1.0 {
+                let track_y0_local = 8.0 * s;
                 let track_h = view_h - 16.0 * s;
                 let thumb_h = ((view_h / total_h) * track_h).clamp(24.0 * s, track_h);
-                let frac = self.scroll_y / self.max_scroll;
-                let thumb_y = 8.0 * s + frac * (track_h - thumb_h);
-                let sb_col = if c.is_dark {
+                let frac = (self.scroll_y / self.max_scroll).clamp(0.0, 1.0);
+                let thumb_y_local = track_y0_local + frac * (track_h - thumb_h);
+                sb_pending = Some((
+                    rx + rw - 14.0 * s,
+                    rx + rw - 2.0 * s,
+                    view_y + track_y0_local,
+                    track_h,
+                    thumb_y_local,
+                    thumb_h,
+                ));
+            }
+
+            for hr in inner_hits {
+                if let Some(mapped) = offset_hit_rect(hr, rx, view_y, view_h) {
+                    self.hits.push(mapped);
+                }
+            }
+            if let Some((sx0, sx1, track_y0_cli, track_h, thumb_y_local, thumb_h)) = sb_pending {
+                let st_sb = self.push_hit(
+                    sx0,
+                    track_y0_cli,
+                    sx1,
+                    track_y0_cli + track_h,
+                    Action::DragScrollbar,
+                );
+                let sb_hovered = st_sb.hovered || st_sb.pressed || self.dragging_scrollbar.is_some();
+                self.scrollbar_geom = Some((
+                    track_y0_cli,
+                    track_h,
+                    view_y + thumb_y_local,
+                    thumb_h,
+                ));
+                let bar_w = if sb_hovered { 5.0 * s } else { 3.0 * s };
+                let bar_x = rw - 5.0 * s - bar_w;
+                let sb_col = if sb_hovered {
+                    if c.is_dark {
+                        Color::from_rgba8(255, 255, 255, 118)
+                    } else {
+                        Color::from_rgba8(0, 0, 0, 108)
+                    }
+                } else if c.is_dark {
                     Color::from_rgba8(255, 255, 255, 58)
                 } else {
                     Color::from_rgba8(0, 0, 0, 52)
                 };
-                if let Some(sb) = rounded_rect(rw - 8.0 * s, thumb_y, 3.0 * s, thumb_h, 1.5 * s) {
+                if let Some(sb) = rounded_rect(bar_x, thumb_y_local, bar_w, thumb_h, bar_w * 0.5) {
                     fill_path(&mut content_pm, &sb, sb_col);
                 }
             }
 
-            blit_clipped(&mut pm, &content_pm, rx.round() as i32, view_y.round() as i32);
-
-            for mut hr in inner_hits {
-                hr.x0 += rx;
-                hr.x1 += rx;
-                hr.y0 += view_y;
-                hr.y1 += view_y;
-                if hr.y1 > view_y && hr.y0 < view_y + view_h {
-                    hr.y0 = hr.y0.max(view_y);
-                    hr.y1 = hr.y1.min(view_y + view_h);
-                    self.hits.push(hr);
-                }
-            }
+            pm.draw_pixmap(
+                rx.round() as i32,
+                view_y.round() as i32,
+                content_pm.as_ref(),
+                &PixmapPaint {
+                    blend_mode: BlendMode::SourceAtop,
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                None,
+            );
+            self.content_pm = Some(content_pm);
         }
 
         // Single crisp 1px inset rim stroke inside window bounds
@@ -1238,6 +1675,7 @@ impl LauncherState {
         }
 
         self.win.present(self.win_x, self.win_y, &pm);
+        self.frame_pm = Some(pm);
     }
 
     fn draw_sidebar(
@@ -1255,7 +1693,7 @@ impl LauncherState {
             fill_path(pm, &sb, c.sidebar_bg);
         }
 
-        // Traffic lights (top-left) — reveal both glyphs when hovering either dot
+        // Traffic lights (top-left) — clean plain circles with subtle hover/press tint
         let tl_y = y0 + 20.0 * s;
         let close_cx = x0 + 20.0 * s;
         let min_cx = x0 + 40.0 * s;
@@ -1275,10 +1713,11 @@ impl LauncherState {
             tl_y + 8.0 * s,
             Action::MinWin,
         );
-        let show_tl_glyphs = close_st.hovered || min_st.hovered;
 
         let close_fill = if close_st.pressed {
             Color::from_rgba8(224, 72, 66, 255)
+        } else if close_st.hovered {
+            Color::from_rgba8(255, 114, 106, 255)
         } else {
             Color::from_rgba8(255, 95, 87, 255)
         };
@@ -1289,6 +1728,8 @@ impl LauncherState {
 
         let min_fill = if min_st.pressed {
             Color::from_rgba8(222, 162, 34, 255)
+        } else if min_st.hovered {
+            Color::from_rgba8(255, 203, 82, 255)
         } else {
             Color::from_rgba8(254, 188, 46, 255)
         };
@@ -1297,52 +1738,27 @@ impl LauncherState {
             stroke_path(pm, &p, Color::from_rgba8(0, 0, 0, 46), 0.7 * s);
         }
 
-        if show_tl_glyphs {
-            let g_sz = (12.0 * s).round().max(8.0) as u32;
-            let k = 4.0;
-            draw_ssaa_4x(
-                pm,
-                (close_cx - g_sz as f32 * 0.5).round() as i32,
-                (tl_y - g_sz as f32 * 0.5).round() as i32,
-                g_sz,
-                g_sz,
-                |hi| {
-                    let cxy = g_sz as f32 * 0.5 * k;
-                    let d = 2.6 * s * k;
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(cxy - d, cxy - d);
-                    pb.line_to(cxy + d, cxy + d);
-                    pb.move_to(cxy + d, cxy - d);
-                    pb.line_to(cxy - d, cxy + d);
-                    if let Some(xp) = pb.finish() {
-                        stroke_path_round(hi, &xp, Color::from_rgba8(78, 12, 10, 230), 1.35 * s * k);
-                    }
-                },
-            );
-            draw_ssaa_4x(
-                pm,
-                (min_cx - g_sz as f32 * 0.5).round() as i32,
-                (tl_y - g_sz as f32 * 0.5).round() as i32,
-                g_sz,
-                g_sz,
-                |hi| {
-                    let cxy = g_sz as f32 * 0.5 * k;
-                    let d = 2.9 * s * k;
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(cxy - d, cxy);
-                    pb.line_to(cxy + d, cxy);
-                    if let Some(mp) = pb.finish() {
-                        stroke_path_round(hi, &mp, Color::from_rgba8(90, 56, 4, 230), 1.35 * s * k);
-                    }
-                },
-            );
-        }
-
-        // Brand header: 4x-SSAA Canopy logo + title + version
+        // Brand header: cached 4x-SSAA Canopy logo + title + version
         let logo_x = x0 + 18.0 * s;
         let logo_y = y0 + 46.0 * s;
         let logo_sz = 36.0 * s;
-        draw_canopy_logo(pm, logo_x, logo_y, logo_sz, s);
+        let logo_px = logo_sz.round().max(16.0) as u32;
+        if self.logo_cache.as_ref().map(|(p, _)| *p) != Some(logo_px) {
+            self.logo_cache = render_canopy_logo(logo_px, s).map(|p| (logo_px, p));
+        }
+        if let Some((_, ref logo_pm)) = self.logo_cache {
+            pm.draw_pixmap(
+                logo_x.round() as i32,
+                logo_y.round() as i32,
+                logo_pm.as_ref(),
+                &PixmapPaint {
+                    blend_mode: BlendMode::SourceOver,
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
 
         draw_text(
             pm,
@@ -1692,6 +2108,7 @@ impl LauncherState {
         _view_h: f32,
         c: &LauncherColors,
         hits: &mut Vec<HitRect>,
+        pin_icon_cache: &mut HashMap<String, Pixmap>,
     ) -> f32 {
         let s = self.scale;
         let cx = 24.0 * s;
@@ -1706,6 +2123,8 @@ impl LauncherState {
             pressed_id: self.pressed_id,
             next_id: base_id,
             scroll_y: self.scroll_y,
+            toggle_anim: &self.toggle_anim,
+            pin_icon_cache,
         };
 
         let mut y = 18.0 * s;
@@ -1859,6 +2278,7 @@ impl LauncherState {
             "Run on Windows Startup",
             "Start the Canopy desktop shell silently when you sign in",
             self.run_on_startup,
+            ToggleKey::Startup,
             Action::ToggleStartup,
         );
         ctx.draw_divider(x + 16.0 * s, y + row_h, w - 32.0 * s);
@@ -1870,6 +2290,7 @@ impl LauncherState {
             "Hide Windows Taskbar",
             "Automatically hide the native taskbar while Canopy is running",
             self.cfg.hide_taskbar,
+            ToggleKey::HideTaskbar,
             Action::ToggleHideTaskbar,
         );
         y += row_h * 2.0 + 16.0 * s;
@@ -1911,7 +2332,10 @@ impl LauncherState {
         let card1_h = slider_row_h * 2.0 + preview_h;
         ctx.draw_card(x, y, w, card1_h);
 
-        let icon_t = ((self.cfg.dock.icon_size as f32 - 36.0) / (80.0 - 36.0)).clamp(0.0, 1.0);
+        let icon_t = self.sliders.display(SliderKind::DockIconSize);
+        let icon_dragging = self
+            .dragging_slider
+            .is_some_and(|d| d.kind == SliderKind::DockIconSize);
         ctx.draw_slider_row(
             x,
             y,
@@ -1921,10 +2345,14 @@ impl LauncherState {
             &format!("{} px", self.cfg.dock.icon_size),
             icon_t,
             SliderKind::DockIconSize,
+            icon_dragging,
         );
         ctx.draw_divider(x + 16.0 * s, y + slider_row_h, w - 32.0 * s);
 
-        let mag_t = ((self.cfg.dock.magnify - 1.0) / (2.25 - 1.0)).clamp(0.0, 1.0);
+        let mag_t = self.sliders.display(SliderKind::DockMagnify);
+        let mag_dragging = self
+            .dragging_slider
+            .is_some_and(|d| d.kind == SliderKind::DockMagnify);
         let mag_label = if self.cfg.dock.magnify <= 1.01 {
             "Off".to_string()
         } else {
@@ -1939,6 +2367,7 @@ impl LauncherState {
             &mag_label,
             mag_t,
             SliderKind::DockMagnify,
+            mag_dragging,
         );
         ctx.draw_divider(x + 16.0 * s, y + slider_row_h * 2.0, w - 32.0 * s);
 
@@ -1967,8 +2396,10 @@ impl LauncherState {
             fill_path(ctx.pm, &mb, mini_bar_col);
         }
 
-        let base_tile = (self.cfg.dock.icon_size as f32 * 0.40).clamp(15.0, 31.0) * s;
-        let mag_scale = (self.cfg.dock.magnify.clamp(1.0, 2.25) - 1.0) * 0.50 + 1.0;
+        let preview_icon = 36.0 + icon_t * (80.0 - 36.0);
+        let preview_mag = 1.0 + mag_t * (2.25 - 1.0);
+        let base_tile = (preview_icon * 0.40).clamp(15.0, 31.0) * s;
+        let mag_scale = (preview_mag.clamp(1.0, 2.25) - 1.0) * 0.50 + 1.0;
         let tile_colors = [
             Color::from_rgba8(100, 210, 255, 255),
             Color::from_rgba8(10, 132, 255, 255),
@@ -2130,13 +2561,34 @@ impl LauncherState {
                     iy + icon_px as f32,
                     Action::SetPinIcon(i),
                 );
-                let icon_src = if let Some(ref c) = custom_icon {
-                    get_custom_icon(c, entry, &label)
-                } else {
-                    get_icon(entry, &label)
-                };
-                if let Some(scaled_icon) = downsample_pixmap_area(&icon_src, icon_px, icon_px) {
-                    blit_pixmap_alpha(ctx.pm, &scaled_icon, ix.round() as i32, iy.round() as i32);
+                let cache_key = format!(
+                    "{}|{}|{}",
+                    entry.to_ascii_lowercase(),
+                    custom_icon.as_deref().unwrap_or(""),
+                    icon_px
+                );
+                if !ctx.pin_icon_cache.contains_key(&cache_key) {
+                    let icon_src = if let Some(ref c) = custom_icon {
+                        get_custom_icon(c, entry, &label)
+                    } else {
+                        get_icon(entry, &label)
+                    };
+                    if let Some(scaled_icon) = downsample_pixmap_area(&icon_src, icon_px, icon_px) {
+                        ctx.pin_icon_cache.insert(cache_key.clone(), scaled_icon);
+                    }
+                }
+                if let Some(scaled_icon) = ctx.pin_icon_cache.get(&cache_key) {
+                    ctx.pm.draw_pixmap(
+                        ix.round() as i32,
+                        iy.round() as i32,
+                        scaled_icon.as_ref(),
+                        &PixmapPaint {
+                            blend_mode: BlendMode::SourceOver,
+                            ..PixmapPaint::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
                 }
                 if let Some(ir) = rounded_rect(
                     ix + 0.5 * s,
@@ -2324,6 +2776,7 @@ impl LauncherState {
             "Enable Menu Bar",
             "Disable if running another top bar such as yasb",
             self.cfg.menu_bar.enabled,
+            ToggleKey::MenuBarEnabled,
             Action::ToggleMenuBarEnabled,
         );
         ctx.draw_divider(x + 16.0 * s, y + row_h, w - 32.0 * s);
@@ -2335,11 +2788,15 @@ impl LauncherState {
             "Transparent Overlay",
             "Clear translucent bar over your desktop wallpaper",
             self.cfg.menu_bar.transparent,
+            ToggleKey::MenuBarTransparent,
             Action::ToggleMenuBarTransparent,
         );
         ctx.draw_divider(x + 16.0 * s, y + row_h * 2.0, w - 32.0 * s);
 
-        let h_t = ((self.cfg.menu_bar.height as f32 - 22.0) / (36.0 - 22.0)).clamp(0.0, 1.0);
+        let h_t = self.sliders.display(SliderKind::MenuBarHeight);
+        let h_dragging = self
+            .dragging_slider
+            .is_some_and(|d| d.kind == SliderKind::MenuBarHeight);
         ctx.draw_slider_row(
             x,
             y + row_h * 2.0,
@@ -2349,6 +2806,7 @@ impl LauncherState {
             &format!("{} px", self.cfg.menu_bar.height),
             h_t,
             SliderKind::MenuBarHeight,
+            h_dragging,
         );
         y += card1_h + 16.0 * s;
 
@@ -2420,21 +2878,21 @@ impl LauncherState {
         ctx.section_label(x, y, "Status Indicators");
         y += 22.0 * s;
         let ind_row_h = 48.0 * s;
-        let ind_items: [(&str, &str, bool, Action); 5] = [
-            ("Wi-Fi Indicator", "Show Wi-Fi icon & network flyout", self.cfg.menu_bar.show_wifi, Action::ToggleWifi),
-            ("Battery Percentage", "Show battery level & power details flyout", self.cfg.menu_bar.show_battery, Action::ToggleBattery),
-            ("System Tray Flyout (^)", "Show Windows tray icons popup", self.cfg.menu_bar.show_app_tray, Action::ToggleAppTray),
-            ("Volume Icon", "Show dedicated volume slider in menu bar", self.cfg.menu_bar.show_volume, Action::ToggleVolume),
-            ("Bluetooth Icon", "Show dedicated Bluetooth icon in menu bar", self.cfg.menu_bar.show_bluetooth, Action::ToggleBluetooth),
+        let ind_items: [(&str, &str, bool, ToggleKey, Action); 5] = [
+            ("Wi-Fi Indicator", "Show Wi-Fi icon & network flyout", self.cfg.menu_bar.show_wifi, ToggleKey::Wifi, Action::ToggleWifi),
+            ("Battery Percentage", "Show battery level & power details flyout", self.cfg.menu_bar.show_battery, ToggleKey::Battery, Action::ToggleBattery),
+            ("System Tray Flyout (^)", "Show Windows tray icons popup", self.cfg.menu_bar.show_app_tray, ToggleKey::AppTray, Action::ToggleAppTray),
+            ("Volume Icon", "Show dedicated volume slider in menu bar", self.cfg.menu_bar.show_volume, ToggleKey::Volume, Action::ToggleVolume),
+            ("Bluetooth Icon", "Show dedicated Bluetooth icon in menu bar", self.cfg.menu_bar.show_bluetooth, ToggleKey::Bluetooth, Action::ToggleBluetooth),
         ];
         let ind_h = (ind_items.len() as f32) * ind_row_h;
         ctx.draw_card(x, y, w, ind_h);
-        for (i, (title, sub, val, act)) in ind_items.into_iter().enumerate() {
+        for (i, (title, sub, val, key, act)) in ind_items.into_iter().enumerate() {
             let ry = y + (i as f32) * ind_row_h;
             if i > 0 {
                 ctx.draw_divider(x + 16.0 * s, ry, w - 32.0 * s);
             }
-            ctx.draw_toggle_row(x, ry, w, ind_row_h, title, sub, val, act);
+            ctx.draw_toggle_row(x, ry, w, ind_row_h, title, sub, val, key, act);
         }
         y += ind_h;
         y
@@ -2499,6 +2957,7 @@ impl LauncherState {
             "App Switcher (Alt+Tab)",
             "Enable macOS-style MRU app & window switcher",
             self.cfg.switcher.enabled,
+            ToggleKey::Switcher,
             Action::ToggleSwitcher,
         );
         y += card1_h + 18.0 * s;
@@ -2575,6 +3034,7 @@ impl LauncherState {
             "Check for Updates Automatically",
             "Periodically look for new Canopy releases on GitHub",
             self.cfg.updates.auto_check,
+            ToggleKey::AutoCheckUpdates,
             Action::ToggleAutoCheckUpdates,
         );
         ctx.draw_divider(x + 16.0 * s, y + upd_status_h + tog_h, w - 32.0 * s);
@@ -2586,6 +3046,7 @@ impl LauncherState {
             "Install Updates Automatically",
             "Download and apply verified updates in the background",
             self.cfg.updates.auto_install,
+            ToggleKey::AutoInstallUpdates,
             Action::ToggleAutoInstallUpdates,
         );
         y += upd_card_h + 18.0 * s;
@@ -3176,6 +3637,8 @@ struct ContentCtx<'a> {
     pressed_id: Option<u32>,
     next_id: u32,
     scroll_y: f32,
+    toggle_anim: &'a HashMap<ToggleKey, f32>,
+    pin_icon_cache: &'a mut HashMap<String, Pixmap>,
 }
 
 impl<'a> ContentCtx<'a> {
@@ -3183,7 +3646,7 @@ impl<'a> ContentCtx<'a> {
         let id = self.next_id;
         self.next_id += 1;
         let hovered = self.hovered_id == Some(id);
-        let pressed = self.pressed_id == Some(id);
+        let pressed = self.pressed_id == Some(id) && hovered;
         self.hits.push(HitRect {
             x0,
             y0,
@@ -3243,6 +3706,7 @@ impl<'a> ContentCtx<'a> {
         title: &str,
         sub: &str,
         on: bool,
+        toggle_key: ToggleKey,
         action: Action,
     ) {
         let s = self.s;
@@ -3291,19 +3755,30 @@ impl<'a> ContentCtx<'a> {
             );
         }
 
-        let track_col = if on { self.c.accent } else { self.c.toggle_off };
+        let t = self
+            .toggle_anim
+            .get(&toggle_key)
+            .copied()
+            .unwrap_or(if on { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        let track_col = lerp_color(self.c.toggle_off, self.c.accent, t);
         if let Some(tr) = rounded_rect(tx, ty, tw, th, th * 0.5) {
             fill_path(self.pm, &tr, track_col);
-            if !on {
-                stroke_path(self.pm, &tr, self.c.card_border, 0.8 * s);
+            if t < 0.99 {
+                let border_col = Color::from_rgba(
+                    self.c.card_border.red(),
+                    self.c.card_border.green(),
+                    self.c.card_border.blue(),
+                    self.c.card_border.alpha() * (1.0 - t),
+                )
+                .unwrap_or(self.c.card_border);
+                stroke_path(self.pm, &tr, border_col, 0.8 * s);
             }
         }
         let knob_r = 8.5 * s;
-        let knob_cx = if on {
-            tx + tw - 2.5 * s - knob_r
-        } else {
-            tx + 2.5 * s + knob_r
-        };
+        let off_cx = tx + 2.5 * s + knob_r;
+        let on_cx = tx + tw - 2.5 * s - knob_r;
+        let knob_cx = off_cx + (on_cx - off_cx) * t;
         let knob_cy = ty + th * 0.5;
         if let Some(sh) = circle(knob_cx, knob_cy + 0.8 * s, knob_r) {
             fill_path(self.pm, &sh, Color::from_rgba8(0, 0, 0, 42));
@@ -3400,6 +3875,7 @@ impl<'a> ContentCtx<'a> {
         value_label: &str,
         frac: f32,
         kind: SliderKind,
+        is_dragging: bool,
     ) {
         let s = self.s;
         let sy = y - self.scroll_y;
@@ -3426,34 +3902,43 @@ impl<'a> ContentCtx<'a> {
         let track_x0 = x + 16.0 * s;
         let track_x1 = x + w - 16.0 * s;
         let track_w = (track_x1 - track_x0).max(10.0);
-        let track_y = sy + 38.0 * s;
-        let track_h = 4.0 * s;
+        let track_h = 5.0 * s;
+        let track_y = sy + 37.5 * s;
         let st = self.push_hit(
             track_x0 - 8.0 * s,
             track_y - 10.0 * s,
             track_x1 + 8.0 * s,
-            track_y + 14.0 * s,
+            track_y + 15.0 * s,
             Action::SetSlider(kind, track_x0, track_x1),
         );
 
         if let Some(bg) = rounded_rect(track_x0, track_y, track_w, track_h, track_h * 0.5) {
             fill_path(self.pm, &bg, self.c.toggle_off);
         }
-        let fill_w = (track_w * frac.clamp(0.0, 1.0)).max(track_h);
+        let clamped_frac = frac.clamp(0.0, 1.0);
+        let fill_w = (track_w * clamped_frac).max(track_h);
         if let Some(fl) = rounded_rect(track_x0, track_y, fill_w, track_h, track_h * 0.5) {
             fill_path(self.pm, &fl, self.c.accent);
         }
-        let knob_cx = track_x0 + track_w * frac.clamp(0.0, 1.0);
+        let knob_cx = track_x0 + track_w * clamped_frac;
         let knob_cy = track_y + track_h * 0.5;
-        if st.hovered || st.pressed {
-            if let Some(halo) = circle(knob_cx, knob_cy, 11.5 * s) {
+        let active = st.hovered || st.pressed || is_dragging;
+        if active {
+            if let Some(halo) = circle(knob_cx, knob_cy, 12.0 * s) {
                 fill_path(self.pm, &halo, Color::from_rgba8(10, 132, 255, 55));
             }
         }
-        if let Some(sh) = circle(knob_cx, knob_cy + 1.0 * s, 8.2 * s) {
+        let knob_r = if is_dragging || st.pressed {
+            8.5 * s
+        } else if st.hovered {
+            8.2 * s
+        } else {
+            7.6 * s
+        };
+        if let Some(sh) = circle(knob_cx, knob_cy + 1.0 * s, knob_r + 0.3 * s) {
             fill_path(self.pm, &sh, Color::from_rgba8(0, 0, 0, 56));
         }
-        if let Some(kb) = circle(knob_cx, knob_cy, 8.0 * s) {
+        if let Some(kb) = circle(knob_cx, knob_cy, knob_r) {
             fill_path(self.pm, &kb, Color::WHITE);
             stroke_path(self.pm, &kb, Color::from_rgba8(0, 0, 0, 32), 0.8 * s);
         }
@@ -3704,11 +4189,11 @@ fn draw_action_icon_ssaa(
     });
 }
 
-fn draw_canopy_logo(pm: &mut Pixmap, x: f32, y: f32, sz: f32, scale: f32) {
-    let px = sz.round().max(16.0) as u32;
+fn render_canopy_logo(px: u32, scale: f32) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(px, px)?;
     let k = 4.0;
     let u = px as f32 * k;
-    draw_ssaa_4x(pm, x.round() as i32, y.round() as i32, px, px, |hi| {
+    draw_ssaa_4x(&mut pm, 0, 0, px, px, |hi| {
         if let Some(bg) = rounded_rect(u * 0.03, u * 0.03, u * 0.94, u * 0.94, u * 0.24) {
             fill_path(hi, &bg, Color::from_rgba8(20, 25, 34, 255));
             stroke_path(hi, &bg, Color::from_rgba8(255, 255, 255, 58), 1.0 * scale * k);
@@ -3742,6 +4227,7 @@ fn draw_canopy_logo(pm: &mut Pixmap, x: f32, y: f32, sz: f32, scale: f32) {
             }
         }
     });
+    Some(pm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3923,80 +4409,6 @@ fn paint_vertical_fade(pm: &mut Pixmap, bg: Color, y_start: i32, height: i32, fa
     }
 }
 
-fn blit_pixmap_alpha(dst: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32) {
-    let dw = dst.width() as i32;
-    let dh = dst.height() as i32;
-    let sw = src.width() as i32;
-    let sh = src.height() as i32;
-    let src_data = src.data();
-    let dst_data = dst.data_mut();
-
-    for sy in 0..sh {
-        let py = dy + sy;
-        if py < 0 || py >= dh {
-            continue;
-        }
-        for sx in 0..sw {
-            let px = dx + sx;
-            if px < 0 || px >= dw {
-                continue;
-            }
-            let si = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
-            let sa = src_data[si + 3] as u32;
-            if sa == 0 {
-                continue;
-            }
-            let di = ((py as usize) * (dw as usize) + (px as usize)) * 4;
-            let inv = 255 - sa;
-            dst_data[di] = (src_data[si] as u32 + (dst_data[di] as u32 * inv + 127) / 255).min(255) as u8;
-            dst_data[di + 1] =
-                (src_data[si + 1] as u32 + (dst_data[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
-            dst_data[di + 2] =
-                (src_data[si + 2] as u32 + (dst_data[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
-            dst_data[di + 3] =
-                (sa + (dst_data[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
-        }
-    }
-}
-
-fn blit_clipped(dst: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32) {
-    let dw = dst.width() as i32;
-    let dh = dst.height() as i32;
-    let sw = src.width() as i32;
-    let sh = src.height() as i32;
-    let src_data = src.data();
-    let dst_data = dst.data_mut();
-
-    for sy in 0..sh {
-        let py = dy + sy;
-        if py < 0 || py >= dh {
-            continue;
-        }
-        for sx in 0..sw {
-            let px = dx + sx;
-            if px < 0 || px >= dw {
-                continue;
-            }
-            let si = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
-            let sa = src_data[si + 3] as u32;
-            if sa == 0 {
-                continue;
-            }
-            let di = ((py as usize) * (dw as usize) + (px as usize)) * 4;
-            let da = dst_data[di + 3] as u32;
-            if da == 0 {
-                continue;
-            }
-            let inv = 255 - sa;
-            dst_data[di] = (src_data[si] as u32 + (dst_data[di] as u32 * inv + 127) / 255).min(255) as u8;
-            dst_data[di + 1] =
-                (src_data[si + 1] as u32 + (dst_data[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
-            dst_data[di + 2] =
-                (src_data[si + 2] as u32 + (dst_data[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Win32 Window Procedure
 // ---------------------------------------------------------------------------
@@ -4008,6 +4420,34 @@ unsafe extern "system" fn launcher_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_APP_FRAME => {
+            frameclock::mark_consumed();
+            let keep = LAUNCHER.with(|l| {
+                let Ok(mut guard) = l.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(s) = guard.as_mut() else {
+                    return false;
+                };
+                let now = Instant::now();
+                let dt = now
+                    .duration_since(s.last_frame)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.05);
+                s.last_frame = now;
+                let (anim_changed, scroll_changed, still_anim) = s.step_animations(dt);
+                if s.needs_render || anim_changed {
+                    s.needs_render = false;
+                    s.render();
+                    if scroll_changed {
+                        s.sync_hover_at_last_mouse();
+                    }
+                }
+                still_anim || s.dragging_slider.is_some() || s.dragging_scrollbar.is_some()
+            });
+            frameclock::set_animating(keep);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS {
                 LAUNCHER.with(|l| {
@@ -4026,8 +4466,11 @@ unsafe extern "system" fn launcher_wndproc(
                     l.try_borrow()
                         .ok()
                         .and_then(|g| {
-                            g.as_ref()
-                                .map(|s| s.hovered_id.is_some() || s.dragging_slider.is_some())
+                            g.as_ref().map(|s| {
+                                s.hovered_id.is_some()
+                                    || s.dragging_slider.is_some()
+                                    || s.dragging_scrollbar.is_some()
+                            })
                         })
                         .unwrap_or(false)
                 });
@@ -4046,7 +4489,6 @@ unsafe extern "system" fn launcher_wndproc(
             enum MoveAction {
                 None,
                 DragWindow(POINT),
-                DragSlider(SliderKind, f32, f32),
                 HoverChanged,
             }
 
@@ -4057,6 +4499,7 @@ unsafe extern "system" fn launcher_wndproc(
                 let Some(s) = guard.as_mut() else {
                     return MoveAction::None;
                 };
+                s.last_mouse = Some((mx, my));
 
                 if !s.tracking_leave {
                     let mut tme = TRACKMOUSEEVENT {
@@ -4079,8 +4522,24 @@ unsafe extern "system" fn launcher_wndproc(
                     return MoveAction::DragWindow(POINT { x: nx, y: ny });
                 }
 
-                if let Some((kind, x0, x1)) = s.dragging_slider {
-                    return MoveAction::DragSlider(kind, x0, x1);
+                if let Some(mut drag) = s.dragging_slider {
+                    let w = (drag.x1 - drag.x0).max(1.0);
+                    let raw_t = ((mx - drag.x0) / w).clamp(0.0, 1.0);
+                    drag.raw_t = raw_t;
+                    s.sliders.set_immediate(drag.kind, raw_t);
+                    if s.apply_slider_t(drag.kind, raw_t) {
+                        drag.dirty = true;
+                    }
+                    s.dragging_slider = Some(drag);
+                    s.request_anim();
+                    return MoveAction::None;
+                }
+
+                if let Some(drag) = s.dragging_scrollbar {
+                    if s.apply_scrollbar_at(drag, my) {
+                        s.request_anim();
+                    }
+                    return MoveAction::None;
                 }
 
                 let new_hov = s
@@ -4108,17 +4567,6 @@ unsafe extern "system" fn launcher_wndproc(
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                MoveAction::DragSlider(kind, x0, x1) => {
-                    LAUNCHER.with(|l| {
-                        if let Ok(mut guard) = l.try_borrow_mut() {
-                            if let Some(s) = guard.as_mut() {
-                                if s.apply_slider_at(kind, x0, x1, mx) {
-                                    s.render();
-                                }
-                            }
-                        }
-                    });
-                }
                 MoveAction::HoverChanged => {
                     LAUNCHER.with(|l| {
                         if let Ok(mut guard) = l.try_borrow_mut() {
@@ -4137,9 +4585,9 @@ unsafe extern "system" fn launcher_wndproc(
                 if let Ok(mut guard) = l.try_borrow_mut() {
                     if let Some(s) = guard.as_mut() {
                         s.tracking_leave = false;
+                        s.last_mouse = None;
                         let had_hov = s.hovered_id.take().is_some();
-                        let had_press = s.pressed_id.take().is_some();
-                        if had_hov || had_press {
+                        if had_hov && s.pressed_id.is_none() {
                             s.render();
                         }
                     }
@@ -4153,7 +4601,9 @@ unsafe extern "system" fn launcher_wndproc(
 
             enum ClickOutcome {
                 None,
-                Action(Action),
+                StartSlider(Action),
+                StartScrollbar,
+                PressButton,
                 StartWindowDrag,
             }
 
@@ -4164,14 +4614,49 @@ unsafe extern "system" fn launcher_wndproc(
                 let Some(s) = guard.as_mut() else {
                     return ClickOutcome::None;
                 };
+                s.last_mouse = Some((mx, my));
                 if let Some(hit) = s.hits.iter().rev().find(|h| h.contains(mx, my)) {
+                    let act = hit.action;
+                    s.hovered_id = Some(hit.id);
                     s.pressed_id = Some(hit.id);
-                    return ClickOutcome::Action(hit.action);
+                    match act {
+                        Action::SetSlider(_, _, _) => {
+                            s.pressed_action = None;
+                            return ClickOutcome::StartSlider(act);
+                        }
+                        Action::DragScrollbar => {
+                            s.pressed_action = None;
+                            if let Some((track_y0, track_h, thumb_y, thumb_h)) = s.scrollbar_geom {
+                                let on_thumb = my >= thumb_y && my <= thumb_y + thumb_h;
+                                let grab_offset_y = if on_thumb {
+                                    my - thumb_y
+                                } else {
+                                    thumb_h * 0.5
+                                };
+                                let drag = ScrollbarDrag {
+                                    track_y0,
+                                    track_h,
+                                    thumb_h,
+                                    grab_offset_y,
+                                };
+                                s.dragging_scrollbar = Some(drag);
+                                if !on_thumb {
+                                    s.apply_scrollbar_at(drag, my);
+                                }
+                                s.request_anim();
+                            }
+                            return ClickOutcome::StartScrollbar;
+                        }
+                        _ => {
+                            s.pressed_action = Some(act);
+                            return ClickOutcome::PressButton;
+                        }
+                    }
                 }
                 let in_header = mx >= s.pad_px
                     && mx <= s.pad_px + s.card_w_dip * s.scale
                     && my >= s.pad_px
-                    && my <= s.pad_px + 48.0 * s.scale;
+                    && my <= s.pad_px + HEADER_H_DIP * s.scale;
                 if in_header {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
@@ -4192,14 +4677,32 @@ unsafe extern "system" fn launcher_wndproc(
                 ClickOutcome::StartWindowDrag => {
                     let _ = SetCapture(hwnd);
                 }
-                ClickOutcome::Action(act) => {
-                    if matches!(act, Action::SetSlider(_, _, _)) {
-                        let _ = SetCapture(hwnd);
-                    }
+                ClickOutcome::StartSlider(act) => {
+                    let _ = SetCapture(hwnd);
                     LAUNCHER.with(|l| {
                         if let Ok(mut guard) = l.try_borrow_mut() {
                             if let Some(s) = guard.as_mut() {
                                 s.handle_action(act, mx);
+                            }
+                        }
+                    });
+                }
+                ClickOutcome::StartScrollbar => {
+                    let _ = SetCapture(hwnd);
+                    LAUNCHER.with(|l| {
+                        if let Ok(mut guard) = l.try_borrow_mut() {
+                            if let Some(s) = guard.as_mut() {
+                                s.render();
+                            }
+                        }
+                    });
+                }
+                ClickOutcome::PressButton => {
+                    let _ = SetCapture(hwnd);
+                    LAUNCHER.with(|l| {
+                        if let Ok(mut guard) = l.try_borrow_mut() {
+                            if let Some(s) = guard.as_mut() {
+                                s.render();
                             }
                         }
                     });
@@ -4209,36 +4712,96 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (need_save, had_press) = LAUNCHER.with(|l| {
-                let Ok(mut guard) = l.try_borrow_mut() else {
-                    return (false, false);
-                };
-                let Some(s) = guard.as_mut() else {
-                    return (false, false);
-                };
-                let had_press = s.pressed_id.take().is_some();
-                if s.dragging_window {
-                    s.dragging_window = false;
-                    let _ = ReleaseCapture();
+            let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut release_cap = false;
+            let mut fire_action: Option<Action> = None;
+            let mut need_render = false;
+
+            LAUNCHER.with(|l| {
+                if let Ok(mut guard) = l.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        s.last_mouse = Some((mx, my));
+                        if s.dragging_window {
+                            s.dragging_window = false;
+                            release_cap = true;
+                        }
+                        if s.dragging_slider.is_some() {
+                            release_cap = true;
+                            s.finish_slider_drag();
+                            need_render = true;
+                        }
+                        if s.dragging_scrollbar.take().is_some() {
+                            release_cap = true;
+                            need_render = true;
+                        }
+                        let pid = s.pressed_id.take();
+                        let pact = s.pressed_action.take();
+                        if pid.is_some() {
+                            release_cap = true;
+                            need_render = true;
+                        }
+                        if let (Some(id), Some(act)) = (pid, pact) {
+                            let still_inside = s
+                                .hits
+                                .iter()
+                                .rev()
+                                .find(|h| h.contains(mx, my))
+                                .is_some_and(|h| h.id == id);
+                            if still_inside {
+                                fire_action = Some(act);
+                            }
+                        }
+                    }
                 }
-                if s.dragging_slider.take().is_some() {
-                    let _ = ReleaseCapture();
-                    return (true, had_press);
-                }
-                (false, had_press)
             });
-            if need_save || had_press {
+            if release_cap {
+                let _ = ReleaseCapture();
+            }
+            if let Some(act) = fire_action {
                 LAUNCHER.with(|l| {
                     if let Ok(mut guard) = l.try_borrow_mut() {
                         if let Some(s) = guard.as_mut() {
-                            if need_save {
-                                s.save_and_apply("Saved & applied");
-                            }
+                            s.handle_action(act, mx);
+                        }
+                    }
+                });
+            } else if need_render {
+                LAUNCHER.with(|l| {
+                    if let Ok(mut guard) = l.try_borrow_mut() {
+                        if let Some(s) = guard.as_mut() {
                             s.render();
                         }
                     }
                 });
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            LAUNCHER.with(|l| {
+                if let Ok(mut guard) = l.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        let mut changed = false;
+                        if s.dragging_window {
+                            s.dragging_window = false;
+                            changed = true;
+                        }
+                        if s.finish_slider_drag() {
+                            changed = true;
+                        }
+                        if s.dragging_scrollbar.take().is_some() {
+                            changed = true;
+                        }
+                        if s.pressed_id.take().is_some() {
+                            changed = true;
+                        }
+                        s.pressed_action = None;
+                        if changed {
+                            s.render();
+                        }
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -4247,11 +4810,11 @@ unsafe extern "system" fn launcher_wndproc(
                 if let Ok(mut guard) = l.try_borrow_mut() {
                     if let Some(s) = guard.as_mut() {
                         if s.max_scroll > 0.0 {
-                            let step = -delta / 120.0 * 38.0 * s.scale;
-                            let next = (s.scroll_y + step).clamp(0.0, s.max_scroll);
-                            if (next - s.scroll_y).abs() > 0.5 {
-                                s.scroll_y = next;
-                                s.render();
+                            let step = -delta / 120.0 * 44.0 * s.scale;
+                            let next = (s.target_scroll_y + step).clamp(0.0, s.max_scroll);
+                            if (next - s.target_scroll_y).abs() > 0.25 {
+                                s.target_scroll_y = next;
+                                s.request_anim();
                             }
                         }
                     }
@@ -4286,6 +4849,7 @@ unsafe extern "system" fn launcher_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            frameclock::stop();
             let _ = KillTimer(hwnd, TIMER_STATUS);
             PostQuitMessage(0);
             LRESULT(0)
@@ -4296,6 +4860,7 @@ unsafe extern "system" fn launcher_wndproc(
                     if let Some(st) = guard.as_mut() {
                         st.tab = Tab::System;
                         st.scroll_y = 0.0;
+                        st.target_scroll_y = 0.0;
                         st.confirm_reset_until = None;
                         updater::check_now(true, false, true, Some(hwnd.0 as isize));
                         st.update_status = updater::current_status();
@@ -4388,5 +4953,101 @@ mod tests {
         assert_eq!(quantize_menubar_height(0.5), 29);
         assert_eq!(quantize_menubar_height(1.0), 36);
         assert_eq!(quantize_menubar_height(1.4), 36);
+    }
+
+    #[test]
+    fn offset_hit_rect_translates_slider_bounds_and_clips_vertically() {
+        let hr = HitRect {
+            x0: 32.0,
+            y0: 10.0,
+            x1: 531.0,
+            y1: 60.0,
+            action: Action::SetSlider(SliderKind::DockIconSize, 40.0, 523.0),
+            id: 7,
+        };
+        let mapped = offset_hit_rect(hr, 217.0, 57.0, 100.0).expect("should remain visible");
+        assert!((mapped.x0 - 249.0).abs() < 1e-4);
+        assert!((mapped.x1 - 748.0).abs() < 1e-4);
+        assert!((mapped.y0 - 67.0).abs() < 1e-4);
+        assert!((mapped.y1 - 117.0).abs() < 1e-4);
+        match mapped.action {
+            Action::SetSlider(SliderKind::DockIconSize, tx0, tx1) => {
+                assert!((tx0 - 257.0).abs() < 1e-4);
+                assert!((tx1 - 740.0).abs() < 1e-4);
+            }
+            _ => panic!("expected SetSlider action"),
+        }
+
+        // Clipped partially at top edge
+        let top_clip = HitRect {
+            x0: 0.0,
+            y0: -20.0,
+            x1: 100.0,
+            y1: 20.0,
+            action: Action::ToggleStartup,
+            id: 1,
+        };
+        let clipped = offset_hit_rect(top_clip, 200.0, 50.0, 100.0).expect("partially visible");
+        assert!((clipped.y0 - 50.0).abs() < 1e-4);
+        assert!((clipped.y1 - 70.0).abs() < 1e-4);
+
+        // Completely above viewport -> None
+        let hidden = HitRect {
+            x0: 0.0,
+            y0: -50.0,
+            x1: 100.0,
+            y1: -10.0,
+            action: Action::ToggleStartup,
+            id: 2,
+        };
+        assert!(offset_hit_rect(hidden, 200.0, 50.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn slider_frac_helpers_clamp_and_roundtrip_quantizers() {
+        assert_eq!(icon_size_to_frac(10), 0.0);
+        assert_eq!(icon_size_to_frac(36), 0.0);
+        assert_eq!(icon_size_to_frac(80), 1.0);
+        assert_eq!(icon_size_to_frac(120), 1.0);
+        for px in (36..=80).step_by(2) {
+            assert_eq!(quantize_icon_size(icon_size_to_frac(px)), px);
+        }
+
+        assert_eq!(magnify_to_frac(0.5), 0.0);
+        assert_eq!(magnify_to_frac(1.0), 0.0);
+        assert_eq!(magnify_to_frac(2.25), 1.0);
+        assert_eq!(magnify_to_frac(3.0), 1.0);
+        for i in 0..=25 {
+            let mag = 1.0 + i as f32 * 0.05;
+            assert!((quantize_magnify(magnify_to_frac(mag)) - mag).abs() < 1e-4);
+        }
+
+        assert_eq!(menubar_height_to_frac(10), 0.0);
+        assert_eq!(menubar_height_to_frac(22), 0.0);
+        assert_eq!(menubar_height_to_frac(36), 1.0);
+        assert_eq!(menubar_height_to_frac(60), 1.0);
+        for h in 22..=36 {
+            assert_eq!(quantize_menubar_height(menubar_height_to_frac(h)), h);
+        }
+    }
+
+    #[test]
+    fn exp_smooth_converges_monotonically_and_snaps() {
+        let mut v = 0.0f32;
+        let mut prev = v;
+        let mut snapped = false;
+        for _ in 0..200 {
+            let active = exp_smooth(&mut v, 1.0, 24.0, 1.0 / 60.0, 0.001);
+            assert!(v >= prev);
+            assert!(v <= 1.0);
+            prev = v;
+            if !active {
+                assert_eq!(v, 1.0);
+                snapped = true;
+                break;
+            }
+        }
+        assert!(snapped);
+        assert!(!exp_smooth(&mut v, 1.0, 24.0, 1.0 / 60.0, 0.001));
     }
 }

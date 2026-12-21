@@ -33,11 +33,11 @@ mod watchdog;
 
 use crate::config::Config;
 use crate::msg::{
-    HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_TASKBAR_GUARD,
-    TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK, WM_APP_FOREGROUND_CHANGED,
-    WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU, WM_APP_OPEN_APP_SUBMENU,
-    WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT,
-    WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
+    HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_FULLSCREEN_SYNC,
+    TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK,
+    WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU,
+    WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG,
+    WM_APP_SHOW_ABOUT, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
     WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
     WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_SYSCTRL_UPDATED, WM_APP_SYSTRAY_UPDATED,
     WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
@@ -300,6 +300,7 @@ fn run_shell(demo: DemoMode) {
     if let Err(e) = menubar::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize menu bar: {e}");
     }
+    sync_fullscreen_zorder();
     if let Err(e) = flyout::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize flyout: {e}");
     }
@@ -423,6 +424,7 @@ unsafe extern "system" fn core_wndproc(
         }
         dock::reregister_appbar();
         menubar::reregister_appbar();
+        sync_fullscreen_zorder();
         systray::on_explorer_restarted();
         return LRESULT(0);
     }
@@ -446,6 +448,11 @@ unsafe extern "system" fn core_wndproc(
                     if taskbar::is_hide_enabled() && !taskbar::is_start_or_search_foreground() {
                         taskbar::rehide_only();
                     }
+                    sync_fullscreen_zorder();
+                }
+                TIMER_FULLSCREEN_SYNC => {
+                    let _ = KillTimer(hwnd, TIMER_FULLSCREEN_SYNC);
+                    sync_fullscreen_zorder();
                 }
                 TIMER_TRACKER_COALESCE => {
                     let _ = KillTimer(hwnd, TIMER_TRACKER_COALESCE);
@@ -453,6 +460,7 @@ unsafe extern "system" fn core_wndproc(
                     dock::on_windows_changed();
                     forcequit::on_windows_changed();
                     switcher::on_windows_changed();
+                    sync_fullscreen_zorder();
                 }
                 TIMER_DEMO => {
                     let _ = KillTimer(hwnd, TIMER_DEMO);
@@ -526,6 +534,7 @@ unsafe extern "system" fn core_wndproc(
         }
         WM_APP_FOREGROUND_CHANGED => {
             menubar::on_foreground_changed();
+            sync_fullscreen_zorder();
             LRESULT(0)
         }
         WM_APP_OPEN_APPLE_MENU => {
@@ -635,6 +644,7 @@ unsafe extern "system" fn core_wndproc(
             let _ = KillTimer(hwnd, TIMER_CONFIG_POLL);
             let _ = KillTimer(hwnd, TIMER_TASKBAR_RESHOW);
             let _ = KillTimer(hwnd, TIMER_TASKBAR_GUARD);
+            let _ = KillTimer(hwnd, TIMER_FULLSCREEN_SYNC);
             let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
             let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_QUIT);
             PostQuitMessage(0);
@@ -695,6 +705,12 @@ fn apply_new_config(new_cfg: Config) {
             }
         }
     }
+}
+
+fn sync_fullscreen_zorder() {
+    let is_fs = tracker::is_primary_monitor_fullscreen();
+    menubar::set_fullscreen_lowered(is_fs);
+    dock::set_fullscreen_lowered(is_fs);
 }
 
 pub fn update_core_config(cfg: Config) {
