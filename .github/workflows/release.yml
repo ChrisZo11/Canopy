@@ -37,7 +37,7 @@ jobs:
           if ($refName -match '^v(.+)$') {
             $ver = $Matches[1]
           } else {
-            $ver = "0.3.2"
+            $ver = "0.4.0"
           }
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"

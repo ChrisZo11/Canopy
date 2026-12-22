@@ -18,6 +18,7 @@ mod launcher_ui;
 mod logger;
 mod menubar;
 mod msg;
+mod plugins;
 mod runtime;
 mod spotlight;
 mod startup;
@@ -36,12 +37,13 @@ use crate::msg::{
     HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_FULLSCREEN_SYNC,
     TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK,
     WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU,
-    WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_RELOAD_CONFIG,
+    WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_REFRESH_SYSTRAY,
+    WM_APP_RELOAD_CONFIG,
     WM_APP_SHOW_ABOUT, WM_APP_SHOW_ABOUT_CANOPY, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL,
     WM_APP_SWITCHER_COMMIT,
     WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
-    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_SYSCTRL_UPDATED, WM_APP_SYSTRAY_UPDATED,
-    WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
+    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_PLUGINS_UPDATED, WM_APP_SYSCTRL_UPDATED,
+    WM_APP_SYSTRAY_UPDATED, WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
 };
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
@@ -62,8 +64,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
     TranslateMessage, MSG, SPI_SETDESKWALLPAPER, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_POPUP,
 };
+
+const PBT_APMSUSPEND: usize = 4;
+const PBT_APMRESUMESUSPEND: usize = 7;
+const PBT_APMRESUMEAUTOMATIC: usize = 18;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -77,7 +84,6 @@ enum DemoMode {
     Wifi,
     Calendar,
     Battery,
-    AppTray,
 }
 
 static DEMO_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -186,7 +192,6 @@ fn main() {
                 Some("wifi") => DemoMode::Wifi,
                 Some("calendar") => DemoMode::Calendar,
                 Some("battery") => DemoMode::Battery,
-                Some("apptray") => DemoMode::AppTray,
                 _ => {
                     launcher_ui::run();
                     return;
@@ -222,7 +227,6 @@ fn run_shell(demo: DemoMode) {
             DemoMode::Wifi => 5,
             DemoMode::Calendar => 6,
             DemoMode::Battery => 7,
-            DemoMode::AppTray => 8,
         },
         Ordering::Release,
     );
@@ -309,6 +313,7 @@ fn run_shell(demo: DemoMode) {
     if let Err(e) = systray::init(core_hwnd) {
         log::error!("Failed to initialize systray: {e}");
     }
+    plugins::init(&cfg, core_hwnd);
     if let Err(e) = spotlight::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize spotlight: {e}");
     }
@@ -350,6 +355,7 @@ fn run_shell(demo: DemoMode) {
     flyout::destroy();
     spotlight::destroy();
     switcher::destroy();
+    plugins::shutdown();
     menubar::destroy();
     dock::destroy();
     forcequit::destroy();
@@ -479,7 +485,6 @@ unsafe extern "system" fn core_wndproc(
                         5 => flyout::show_demo(flyout::FlyoutKind::Wifi),
                         6 => flyout::show_demo(flyout::FlyoutKind::Calendar),
                         7 => flyout::show_demo(flyout::FlyoutKind::Battery),
-                        8 => flyout::show_demo(flyout::FlyoutKind::AppTray),
                         _ => {}
                     }
                 }
@@ -557,8 +562,27 @@ unsafe extern "system" fn core_wndproc(
             LRESULT(0)
         }
         WM_APP_SYSTRAY_UPDATED => {
-            flyout::on_systray_updated();
+            menubar::refresh_systray();
             LRESULT(0)
+        }
+        WM_APP_REFRESH_SYSTRAY => {
+            systray::refresh();
+            LRESULT(0)
+        }
+        WM_APP_PLUGINS_UPDATED => {
+            menubar::refresh_plugins();
+            flyout::refresh_plugins();
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            match wparam.0 {
+                PBT_APMSUSPEND => plugins::set_paused(true),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    plugins::set_paused(tracker::is_primary_monitor_fullscreen());
+                }
+                _ => {}
+            }
+            LRESULT(1)
         }
         WM_APP_SHOW_ABOUT => {
             let cfg = CORE.with(|c| c.borrow().as_ref().map(|s| s.cfg.clone()));
@@ -706,6 +730,7 @@ fn apply_new_config(new_cfg: Config) {
         theme::apply_win32_menu_theme(&cfg.theme);
         dock::apply_config(&cfg);
         hooks::apply_config(&cfg);
+        plugins::on_config_changed(&cfg);
         about::on_theme_changed(&cfg);
         spotlight::on_theme_changed(&cfg);
         flyout::on_theme_changed(&cfg);
@@ -728,6 +753,7 @@ fn apply_new_config(new_cfg: Config) {
 fn sync_fullscreen_zorder() {
     let is_fs = tracker::is_primary_monitor_fullscreen();
     menubar::set_fullscreen_lowered(is_fs);
+    plugins::set_paused(is_fs);
     dock::set_fullscreen_lowered(is_fs);
 }
 

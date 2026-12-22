@@ -2,6 +2,15 @@
 
 All notable changes to Canopy will be documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Pinned Menu Bar Tray Apps & Smart Auto-Monochrome Icons (`src/menubar.rs`, `src/gfx/icons.rs`, `src/systray.rs`, `src/config.rs`, `src/launcher_ui.rs`):** Pin selected Windows system tray apps directly onto the top Menu Bar with stable deterministic `app_id`s, `AutoMono` smart monochrome icon filtering (strips opaque square backgrounds and preserves inner-glyph contrast on colorful badges) or `Original` color mode, per-app custom template/color icon overrides, left/double/middle/right native click forwarding, `Shift+Right-Click` Canopy quick actions, and live management/reordering in **Canopy Settings → Menu Bar**.
+- **Declarative Status Menu Plugin System (`src/plugins.rs`, `src/menubar.rs`, `src/flyout.rs`, `src/msg.rs`, `src/launcher_ui.rs`):** Lightweight zero-idle JSON plugin engine (`%APPDATA%\Canopy\plugins\`) supporting `poll` (`CREATE_NO_WINDOW`, enforced timeout) and `file` (mtime) modes, 13 built-in 4× SSAA vector icons + local image icons, frosted-glass tabbed/single-pane popovers (`header`, `divider`, `progress`, `row`, `action`), right-click plugin controls, and **Status Plugins** management in Canopy Settings.
+
+### Changed & Fixed
+- **Streamlined Menu Bar & Tray Discovery (`src/menubar.rs`, `src/flyout.rs`, `src/systray.rs`, `src/main.rs`, `src/launcher_ui.rs`):** Removed the redundant App Tray (`^`) chevron and flyout in favor of managing pinned tray apps directly from Canopy Settings (preserving backward-compatible `config.json` deserialization via `#[serde(alias = "appTray")]`), added `WM_APP_REFRESH_SYSTRAY` with `HWND_MESSAGE` `TaskbarCreated` broadcast and automatic Settings reload, and added `runtime_tray.json` + 32×32 PNG icon snapshot caching.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added

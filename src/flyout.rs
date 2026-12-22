@@ -1,6 +1,5 @@
 use crate::activate;
 use crate::config::Config;
-use crate::gfx::icons;
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{
     add_circular_arc, circle, draw_ssaa_4x, fill_path, rounded_rect, stroke_path,
@@ -8,16 +7,17 @@ use crate::gfx::shapes::{
 };
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
 use crate::menubar;
+use crate::plugins::{self, PluginItem, PluginSnapshot};
 use crate::sysctrl::{
     self, BtDeviceKind, MediaAction, PowerMode, SystemSnapshot, WifiAuthKind, WifiCipherKind,
     WifiSecurity,
 };
-use crate::systray::{self, TrayClickKind};
 use crate::theme::{self, Palette};
 use std::cell::RefCell;
-use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
+use std::collections::HashMap;
+use tiny_skia::{Color, PathBuilder, Pixmap};
 use windows::core::w;
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, WA_INACTIVE,
     WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -41,12 +41,12 @@ const WIFI_PASSWORD_MAX_CHARS: usize = 63;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutKind {
     ControlCenter,
-    AppTray,
     Wifi,
     Bluetooth,
     Volume,
     Battery,
     Calendar,
+    Plugin(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,8 +90,15 @@ enum HitAction {
     PrevMonth,
     NextMonth,
     ResetMonth,
-    AppTrayIcon { key: u64, rect: RECT },
-    RefreshAppTray,
+    SelectPluginTab {
+        plugin_id: String,
+        tab_idx: usize,
+    },
+    PluginAction {
+        plugin_id: String,
+        open_url: Option<String>,
+        action_id: Option<String>,
+    },
     OpenUri(&'static str),
 }
 
@@ -260,6 +267,7 @@ struct FlyoutState {
     volume_track: Option<(f32, f32)>,
     wifi_prompt: Option<WifiPasswordPrompt>,
     bt_refresh_ticks: u32,
+    plugin_tabs: HashMap<String, usize>,
 }
 
 thread_local! {
@@ -305,6 +313,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
             volume_track: None,
             wifi_prompt: None,
             bt_refresh_ticks: 0,
+            plugin_tabs: HashMap::new(),
         });
     });
     Ok(())
@@ -373,10 +382,12 @@ fn open_kind(
         }
         FlyoutKind::Wifi => sysctrl::request_wifi_refresh(true),
         FlyoutKind::Bluetooth => sysctrl::request_bt_refresh(),
-        FlyoutKind::AppTray => {
-            let _ = systray::prune_dead();
-        }
         FlyoutKind::Calendar => {}
+        FlyoutKind::Plugin(idx) => {
+            if idx >= plugins::snapshot().len() {
+                return;
+            }
+        }
     }
 
     let st_now = unsafe { GetLocalTime() };
@@ -457,16 +468,26 @@ pub fn on_sysctrl_updated() {
     });
 }
 
-pub fn on_systray_updated() {
-    FLYOUT.with(|f| {
-        if let Ok(mut guard) = f.try_borrow_mut() {
-            if let Some(s) = guard.as_mut() {
-                if s.visible_kind == Some(FlyoutKind::AppTray) {
-                    s.render();
-                }
+pub fn refresh_plugins() {
+    let should_hide = FLYOUT.with(|f| {
+        let Ok(mut guard) = f.try_borrow_mut() else {
+            return false;
+        };
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        if let Some(FlyoutKind::Plugin(idx)) = s.visible_kind {
+            let snaps = plugins::snapshot();
+            if idx >= snaps.len() {
+                return true;
             }
+            s.render();
         }
+        false
     });
+    if should_hide {
+        hide();
+    }
 }
 
 pub fn on_theme_changed(cfg: &Config) {
@@ -537,34 +558,37 @@ impl FlyoutState {
             return;
         };
         let snap = sysctrl::snapshot();
-        let tray_icons = if kind == FlyoutKind::AppTray {
-            systray::snapshot()
-        } else {
-            Vec::new()
+        let plugin_snap: Option<PluginSnapshot> = match kind {
+            FlyoutKind::Plugin(idx) => plugins::snapshot().into_iter().nth(idx),
+            _ => None,
         };
+        if matches!(kind, FlyoutKind::Plugin(_)) && plugin_snap.is_none() {
+            return;
+        }
         let s = self.scale;
+
+        let max_h_dip = {
+            let avail_h_px = (self.mon_top + self.mon_h - (self.bar_bottom_y + dip(6.0, s)) - dip(10.0, s))
+                .max(dip(180.0, s));
+            (avail_h_px as f32 / s).clamp(180.0, 640.0)
+        };
 
         let width_dip = match kind {
             FlyoutKind::ControlCenter => 324.0,
-            FlyoutKind::AppTray => 278.0,
             FlyoutKind::Wifi | FlyoutKind::Bluetooth | FlyoutKind::Volume | FlyoutKind::Calendar => {
                 296.0
             }
             FlyoutKind::Battery => 308.0,
+            FlyoutKind::Plugin(_) => plugin_snap
+                .as_ref()
+                .and_then(|p| p.payload.as_ref())
+                .and_then(|pl| pl.popover.as_ref())
+                .and_then(|pop| pop.width)
+                .unwrap_or(320.0)
+                .clamp(220.0, 440.0),
         };
         let height_dip = match kind {
             FlyoutKind::ControlCenter => 360.0,
-            FlyoutKind::AppTray => {
-                if tray_icons.is_empty() {
-                    98.0
-                } else {
-                    const COLS: usize = 5;
-                    let total_rows = (tray_icons.len() + COLS - 1) / COLS;
-                    let visible_rows = total_rows.clamp(1, 5) as f32;
-                    let grid_h = visible_rows * 46.0 + (visible_rows - 1.0) * 6.0;
-                    34.0 + 10.0 + grid_h + 12.0
-                }
-            }
             FlyoutKind::Wifi => {
                 // Drop prompt automatically if Wi-Fi was turned off or already connected to that SSID.
                 if let Some(ref prompt) = self.wifi_prompt {
@@ -599,6 +623,15 @@ impl FlyoutState {
             FlyoutKind::Volume => compute_volume_flyout_height_dip(snap.audio_devices.len()),
             FlyoutKind::Battery => compute_battery_layout(&snap).total_height_dip,
             FlyoutKind::Calendar => 324.0,
+            FlyoutKind::Plugin(_) => {
+                let plugin = plugin_snap.as_ref().unwrap();
+                let active_tab = self
+                    .plugin_tabs
+                    .get(&plugin.id)
+                    .copied()
+                    .unwrap_or(0);
+                compute_plugin_flyout_height_dip(plugin, active_tab, max_h_dip)
+            }
         };
 
         let w = dip(width_dip, s).max(1);
@@ -629,12 +662,16 @@ impl FlyoutState {
 
         match kind {
             FlyoutKind::ControlCenter => self.render_control_center(&mut pm, wf, hf, &snap),
-            FlyoutKind::AppTray => self.render_app_tray(&mut pm, wf, &tray_icons),
             FlyoutKind::Wifi => self.render_wifi(&mut pm, wf, hf, &snap),
             FlyoutKind::Bluetooth => self.render_bluetooth(&mut pm, wf, hf, &snap),
             FlyoutKind::Volume => self.render_volume(&mut pm, wf, hf, &snap),
             FlyoutKind::Battery => self.render_battery(&mut pm, wf, hf, &snap),
             FlyoutKind::Calendar => self.render_calendar(&mut pm, wf, hf),
+            FlyoutKind::Plugin(_) => {
+                if let Some(ref plugin) = plugin_snap {
+                    self.render_plugin(&mut pm, wf, hf, plugin);
+                }
+            }
         }
 
         // Draw subtle hover highlights for interactive targets that opted in
@@ -2723,189 +2760,720 @@ impl FlyoutState {
         self.draw_footer_link(pm, wf, hf, "Date & Time Settings…", "ms-settings:dateandtime");
     }
 
-    fn render_app_tray(
-        &mut self,
-        pm: &mut Pixmap,
-        wf: f32,
-        icons: &[systray::TrayAppIcon],
-    ) {
-        const COLS: usize = 5;
-        const MAX_VIS_ROWS: usize = 5;
+    fn plugin_progress_color(&self, value: f32) -> Color {
+        if value >= 0.90 {
+            if self.palette.is_dark {
+                Color::from_rgba8(255, 69, 58, 255)
+            } else {
+                Color::from_rgba8(220, 53, 69, 255)
+            }
+        } else if value >= 0.75 {
+            if self.palette.is_dark {
+                Color::from_rgba8(255, 159, 10, 255)
+            } else {
+                Color::from_rgba8(217, 119, 6, 255)
+            }
+        } else {
+            self.palette.accent
+        }
+    }
+
+    fn render_plugin(&mut self, pm: &mut Pixmap, wf: f32, hf: f32, plugin: &PluginSnapshot) {
         let s = self.scale;
         let pad = 12.0 * s;
-        let cell = 46.0 * s;
-        let gap = 6.0 * s;
-
-        let total_rows = if icons.is_empty() {
-            0
-        } else {
-            (icons.len() + COLS - 1) / COLS
-        };
-        let max_off = total_rows.saturating_sub(MAX_VIS_ROWS);
-        if self.scroll_offset > max_off {
-            self.scroll_offset = max_off;
-        }
-        let start_idx = (self.scroll_offset * COLS).min(icons.len());
-        let end_idx = (start_idx + COLS * MAX_VIS_ROWS).min(icons.len());
-        let visible_icons = &icons[start_idx..end_idx];
-
-        let title_str = match self.hovered_idx.and_then(|i| visible_icons.get(i)) {
-            Some(hovered) if !hovered.tooltip.is_empty() => hovered.tooltip.clone(),
-            _ if icons.is_empty() => "App Tray".to_string(),
-            _ => format!("App Tray ({})", icons.len()),
-        };
-
+        let iw = wf - pad * 2.0;
         let mut y = pad;
-        let header_max_w = (wf - pad * 2.0 - 28.0 * s).max(80.0 * s);
-        let fitted_title = fit_ellipsis(&title_str, 13.0 * s, FontKind::Bold, header_max_w);
-        draw_text(
-            pm,
-            &fitted_title,
-            pad,
-            y + 2.0 * s,
-            13.0 * s,
-            FontKind::Bold,
-            self.palette.text,
-        );
 
-        let ref_x = wf - pad - 22.0 * s;
-        draw_refresh_icon(pm, ref_x + 11.0 * s, y + 11.0 * s, s, self.palette.text_dim);
+        let popover = plugin.payload.as_ref().and_then(|pl| pl.popover.as_ref());
+        let has_tabs = popover.is_some_and(|p| !p.tabs.is_empty());
 
-        y += 28.0 * s;
-        if let Some(line) = rounded_rect(pad, y, wf - pad * 2.0, 1.0, 0.0) {
-            fill_path(pm, &line, self.palette.border);
-        }
-        y += 10.0 * s;
+        // Missing payload / loading / error state
+        if plugin.payload.is_none() {
+            let title = fit_ellipsis(&plugin.name, 13.5 * s, FontKind::Bold, iw);
+            draw_text(pm, &title, pad, y, 13.5 * s, FontKind::Bold, self.palette.text);
+            y += 24.0 * s;
+            if let Some(line) = rounded_rect(pad, y, iw, 1.0, 0.0) {
+                fill_path(pm, &line, self.palette.border);
+            }
+            y += 10.0 * s;
 
-        if visible_icons.is_empty() {
-            let msg = "No tray apps yet";
-            let (mw, mh) = measure(msg, 12.0 * s, FontKind::Regular);
+            if let Some(ref err) = plugin.last_error {
+                let err_color = if self.palette.is_dark {
+                    Color::from_rgba8(255, 105, 97, 255)
+                } else {
+                    Color::from_rgba8(204, 41, 41, 255)
+                };
+                let fitted = fit_ellipsis(err, 11.5 * s, FontKind::Regular, iw);
+                draw_text(pm, &fitted, pad, y, 11.5 * s, FontKind::Regular, err_color);
+            } else {
+                draw_text(
+                    pm,
+                    "Loading…",
+                    pad,
+                    y,
+                    12.0 * s,
+                    FontKind::Regular,
+                    self.palette.text_dim,
+                );
+            }
+            y += 24.0 * s;
+
+            if let Some(line) = rounded_rect(pad, y, iw, 1.0, 0.0) {
+                fill_path(pm, &line, self.palette.border);
+            }
+            y += 6.0 * s;
+
+            let act_h = 28.0 * s;
+            let ic_sz = 14.0 * s;
+            plugins::draw_plugin_icon(
+                pm,
+                "refresh",
+                &plugin.dir,
+                true,
+                pad + 8.0 * s,
+                y + (act_h - ic_sz) * 0.5,
+                ic_sz,
+                self.palette.text_dim,
+                None,
+            );
+            let (_, lh) = measure("Refresh", 12.0 * s, FontKind::Medium);
             draw_text(
                 pm,
-                msg,
-                (wf - mw) * 0.5,
-                y + (34.0 * s - mh) * 0.5,
+                "Refresh",
+                pad + 8.0 * s + ic_sz + 8.0 * s,
+                y + (act_h - lh) * 0.5,
+                12.0 * s,
+                FontKind::Medium,
+                self.palette.text,
+            );
+            self.push_hit(
+                pad,
+                y,
+                pad + iw,
+                y + act_h,
+                7.0 * s,
+                true,
+                HitAction::PluginAction {
+                    plugin_id: plugin.id.clone(),
+                    open_url: None,
+                    action_id: Some("refresh".to_string()),
+                },
+            );
+            return;
+        }
+
+        // Tabbed header bar
+        let mut active_tab_idx = 0usize;
+        if let Some(pop) = popover {
+            if has_tabs {
+                let n = pop.tabs.len();
+                active_tab_idx = self
+                    .plugin_tabs
+                    .get(&plugin.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(n - 1);
+
+                let bar_h = 30.0 * s;
+                let bar_r = 8.5 * s;
+                if let Some(bar_bg) = rounded_rect(pad, y, iw, bar_h, bar_r) {
+                    fill_path(pm, &bar_bg, self.subcard_bg());
+                    stroke_path(pm, &bar_bg, self.palette.border, 0.8);
+                }
+
+                let inner_pad = 2.5 * s;
+                let tab_w = (iw - inner_pad * 2.0) / n as f32;
+                let tab_h = bar_h - inner_pad * 2.0;
+                let tab_y = y + inner_pad;
+
+                for (ti, tab) in pop.tabs.iter().enumerate() {
+                    let tx = pad + inner_pad + ti as f32 * tab_w;
+                    let is_active = ti == active_tab_idx;
+
+                    if is_active {
+                        if let Some(pill) = rounded_rect(tx, tab_y, tab_w, tab_h, 6.5 * s) {
+                            let fill = if self.palette.is_dark {
+                                Color::from_rgba8(68, 68, 78, 255)
+                            } else {
+                                Color::from_rgba8(255, 255, 255, 255)
+                            };
+                            fill_path(pm, &pill, fill);
+                            if !self.palette.is_dark {
+                                stroke_path(pm, &pill, Color::from_rgba8(0, 0, 0, 18), 0.7);
+                            }
+                        }
+                    }
+
+                    let font = if is_active {
+                        FontKind::Bold
+                    } else {
+                        FontKind::Medium
+                    };
+                    let fg = if is_active {
+                        self.palette.text
+                    } else {
+                        self.palette.text_dim
+                    };
+                    let icon_sz = 12.5 * s;
+                    let has_icon = tab
+                        .icon
+                        .as_deref()
+                        .is_some_and(|ic| !ic.trim().is_empty());
+                    let max_lbl_w = (tab_w - 10.0 * s - if has_icon { icon_sz + 4.0 * s } else { 0.0 })
+                        .max(18.0 * s);
+                    let lbl = fit_ellipsis(&tab.label, 11.5 * s, font, max_lbl_w);
+                    let (lw, lh) = measure(&lbl, 11.5 * s, font);
+                    let content_w = lw + if has_icon { icon_sz + 4.0 * s } else { 0.0 };
+                    let mut cx = tx + (tab_w - content_w) * 0.5;
+                    let cy_adj = if tab.badge_progress.is_some() {
+                        -1.5 * s
+                    } else {
+                        0.0
+                    };
+                    if let Some(ref ic) = tab.icon {
+                        if !ic.trim().is_empty() {
+                            plugins::draw_plugin_icon(
+                                pm,
+                                ic,
+                                &plugin.dir,
+                                true,
+                                cx,
+                                tab_y + (tab_h - icon_sz) * 0.5 + cy_adj,
+                                icon_sz,
+                                fg,
+                                None,
+                            );
+                            cx += icon_sz + 4.0 * s;
+                        }
+                    }
+                    draw_text(
+                        pm,
+                        &lbl,
+                        cx,
+                        tab_y + (tab_h - lh) * 0.5 + cy_adj,
+                        11.5 * s,
+                        font,
+                        fg,
+                    );
+
+                    if let Some(bp) = tab.badge_progress {
+                        let clamped = bp.clamp(0.0, 1.0);
+                        let bx = tx + 8.0 * s;
+                        let bw = (tab_w - 16.0 * s).max(8.0 * s);
+                        let bh = 2.2 * s;
+                        let by = tab_y + tab_h - bh - 2.0 * s;
+                        if let Some(tr) = rounded_rect(bx, by, bw, bh, bh * 0.5) {
+                            let tr_col = if self.palette.is_dark {
+                                Color::from_rgba8(255, 255, 255, 26)
+                            } else {
+                                Color::from_rgba8(0, 0, 0, 20)
+                            };
+                            fill_path(pm, &tr, tr_col);
+                        }
+                        if clamped > 0.0 {
+                            let fw = (bw * clamped).max(bh);
+                            if let Some(fl) = rounded_rect(bx, by, fw.min(bw), bh, bh * 0.5) {
+                                fill_path(pm, &fl, self.plugin_progress_color(clamped));
+                            }
+                        }
+                    }
+
+                    self.push_hit(
+                        tx,
+                        tab_y,
+                        tx + tab_w,
+                        tab_y + tab_h,
+                        6.5 * s,
+                        !is_active,
+                        HitAction::SelectPluginTab {
+                            plugin_id: plugin.id.clone(),
+                            tab_idx: ti,
+                        },
+                    );
+                }
+
+                y += bar_h + 10.0 * s;
+            }
+        }
+
+        // Optional non-fatal refresh error banner when displaying cached payload
+        if let Some(ref err) = plugin.last_error {
+            let err_h = 20.0 * s;
+            let err_bg = if self.palette.is_dark {
+                Color::from_rgba8(255, 69, 58, 36)
+            } else {
+                Color::from_rgba8(220, 53, 69, 24)
+            };
+            let err_fg = if self.palette.is_dark {
+                Color::from_rgba8(255, 130, 122, 255)
+            } else {
+                Color::from_rgba8(180, 32, 32, 255)
+            };
+            if let Some(box_p) = rounded_rect(pad, y, iw, err_h, 6.0 * s) {
+                fill_path(pm, &box_p, err_bg);
+            }
+            let fitted = fit_ellipsis(err, 10.5 * s, FontKind::Regular, iw - 12.0 * s);
+            let (_, eh) = measure(&fitted, 10.5 * s, FontKind::Regular);
+            draw_text(
+                pm,
+                &fitted,
+                pad + 6.0 * s,
+                y + (err_h - eh) * 0.5,
+                10.5 * s,
+                FontKind::Regular,
+                err_fg,
+            );
+            y += err_h + 8.0 * s;
+        }
+
+        let items: &[PluginItem] = match popover {
+            Some(pop) if has_tabs => &pop.tabs[active_tab_idx].items,
+            Some(pop) => &pop.items,
+            None => &[],
+        };
+
+        if items.is_empty() {
+            if !has_tabs {
+                let title = fit_ellipsis(&plugin.name, 13.5 * s, FontKind::Bold, iw);
+                draw_text(pm, &title, pad, y, 13.5 * s, FontKind::Bold, self.palette.text);
+                y += 24.0 * s;
+            }
+            draw_text(
+                pm,
+                "No items",
+                pad,
+                y,
                 12.0 * s,
                 FontKind::Regular,
                 self.palette.text_dim,
             );
-        } else {
-            let hires_box = (24.0 * s).round().max(1.0) as u32;
-            let native_tray_box = (16.0 * s).round().max(1.0) as u32;
-            let paint_nearest = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Nearest,
-            };
-            let paint_bilinear = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Bilinear,
-            };
-            let tile_r = 10.0 * s;
-            let tile_border = if self.palette.is_dark {
-                Color::from_rgba8(255, 255, 255, 16)
-            } else {
-                Color::from_rgba8(0, 0, 0, 14)
-            };
-
-            for (idx, item) in visible_icons.iter().enumerate() {
-                let row = idx / COLS;
-                let col = idx % COLS;
-                let cx0 = pad + col as f32 * (cell + gap);
-                let cy0 = y + row as f32 * (cell + gap);
-                let cx1 = cx0 + cell;
-                let cy1 = cy0 + cell;
-
-                if let Some(tile) = rounded_rect(cx0, cy0, cell, cell, tile_r) {
-                    fill_path(pm, &tile, self.subcard_bg());
-                    stroke_path(pm, &tile, tile_border, 0.8);
-                }
-
-                let adapted = adapt_icon_for_bg(&item.icon, self.palette.is_dark);
-                let icon_pm = adapted.as_ref().unwrap_or(&item.icon);
-                let src_w = icon_pm.width().max(1);
-                let src_h = icon_pm.height().max(1);
-                let src_max = src_w.max(src_h);
-
-                if src_max >= 32 || src_max > hires_box {
-                    let fit = hires_box as f32 / src_max as f32;
-                    let dst_w = (src_w as f32 * fit).round().max(1.0) as u32;
-                    let dst_h = (src_h as f32 * fit).round().max(1.0) as u32;
-                    let downsampled = icons::downsample_pixmap_area(icon_pm, dst_w, dst_h);
-                    let draw_pm = downsampled.as_ref().unwrap_or(icon_pm);
-                    let dw = draw_pm.width() as f32;
-                    let dh = draw_pm.height() as f32;
-                    let ix = (cx0 + (cell - dw) * 0.5).round();
-                    let iy = (cy0 + (cell - dh) * 0.5).round();
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        draw_pm.as_ref(),
-                        &paint_nearest,
-                        Transform::from_translate(ix, iy),
-                        None,
-                    );
-                } else if src_max >= native_tray_box {
-                    let ix = (cx0 + (cell - src_w as f32) * 0.5).round();
-                    let iy = (cy0 + (cell - src_h as f32) * 0.5).round();
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        icon_pm.as_ref(),
-                        &paint_nearest,
-                        Transform::from_translate(ix, iy),
-                        None,
-                    );
-                } else {
-                    let fit = native_tray_box as f32 / src_max as f32;
-                    let dst_w = (src_w as f32 * fit).round().max(1.0);
-                    let dst_h = (src_h as f32 * fit).round().max(1.0);
-                    let ix = (cx0 + (cell - dst_w) * 0.5).round();
-                    let iy = (cy0 + (cell - dst_h) * 0.5).round();
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        icon_pm.as_ref(),
-                        &paint_bilinear,
-                        Transform::from_scale(dst_w / src_w as f32, dst_h / src_h as f32)
-                            .post_translate(ix, iy),
-                        None,
-                    );
-                }
-
-                let screen_rect = RECT {
-                    left: self.win_x + cx0.round() as i32,
-                    top: self.win_y + cy0.round() as i32,
-                    right: self.win_x + cx1.round() as i32,
-                    bottom: self.win_y + cy1.round() as i32,
-                };
-                self.push_hit(
-                    cx0,
-                    cy0,
-                    cx1,
-                    cy1,
-                    tile_r,
-                    true,
-                    HitAction::AppTrayIcon {
-                        key: item.key,
-                        rect: screen_rect,
-                    },
-                );
-            }
+            y += 24.0 * s;
+            let act_h = 28.0 * s;
+            let ic_sz = 14.0 * s;
+            plugins::draw_plugin_icon(
+                pm,
+                "refresh",
+                &plugin.dir,
+                true,
+                pad + 8.0 * s,
+                y + (act_h - ic_sz) * 0.5,
+                ic_sz,
+                self.palette.text_dim,
+                None,
+            );
+            let (_, lh) = measure("Refresh", 12.0 * s, FontKind::Medium);
+            draw_text(
+                pm,
+                "Refresh",
+                pad + 8.0 * s + ic_sz + 8.0 * s,
+                y + (act_h - lh) * 0.5,
+                12.0 * s,
+                FontKind::Medium,
+                self.palette.text,
+            );
+            self.push_hit(
+                pad,
+                y,
+                pad + iw,
+                y + act_h,
+                7.0 * s,
+                true,
+                HitAction::PluginAction {
+                    plugin_id: plugin.id.clone(),
+                    open_url: None,
+                    action_id: Some("refresh".to_string()),
+                },
+            );
+            return;
         }
 
-        // Push refresh button hit after icon tiles so hits[0..visible_icons.len()] aligns 1:1
-        self.push_hit(
-            ref_x,
-            pad - 1.0 * s,
-            ref_x + 22.0 * s,
-            pad + 21.0 * s,
-            6.0 * s,
-            true,
-            HitAction::RefreshAppTray,
-        );
+        // Scrollable item list clamped cleanly to available popover height
+        let body_bottom = hf - pad;
+        let avail_items_dip = ((body_bottom - y) / s).max(20.0);
+        let max_off = max_plugin_scroll_offset(items, avail_items_dip);
+        if self.scroll_offset > max_off {
+            self.scroll_offset = max_off;
+        }
+        let start_idx = self.scroll_offset.min(items.len());
+        let needs_scroll = max_off > 0;
+        let content_w = if needs_scroll { iw - 7.0 * s } else { iw };
+
+        let mut drawn_count = 0usize;
+        for item in &items[start_idx..] {
+            let item_h = plugin_item_height_dip(item) * s;
+            if drawn_count > 0 && y + item_h > body_bottom + 1.0 * s {
+                break;
+            }
+            drawn_count += 1;
+
+            match item {
+                PluginItem::Header {
+                    title,
+                    subtitle,
+                    right,
+                } => {
+                    let right_w = if right.is_empty() {
+                        0.0
+                    } else {
+                        measure(right, 11.0 * s, FontKind::Medium).0 + 8.0 * s
+                    };
+                    let title_max = (content_w - right_w).max(40.0 * s);
+                    let t_fit = fit_ellipsis(title, 13.0 * s, FontKind::Bold, title_max);
+                    draw_text(
+                        pm,
+                        &t_fit,
+                        pad,
+                        y + 2.0 * s,
+                        13.0 * s,
+                        FontKind::Bold,
+                        self.palette.text,
+                    );
+                    if !right.is_empty() {
+                        let (rw, _) = measure(right, 11.0 * s, FontKind::Medium);
+                        draw_text(
+                            pm,
+                            right,
+                            pad + content_w - rw,
+                            y + 3.5 * s,
+                            11.0 * s,
+                            FontKind::Medium,
+                            self.palette.text_dim,
+                        );
+                    }
+                    if !subtitle.is_empty() {
+                        let s_fit = fit_ellipsis(subtitle, 10.5 * s, FontKind::Regular, content_w);
+                        draw_text(
+                            pm,
+                            &s_fit,
+                            pad,
+                            y + 20.0 * s,
+                            10.5 * s,
+                            FontKind::Regular,
+                            self.palette.text_dim,
+                        );
+                    }
+                }
+                PluginItem::Divider => {
+                    let ly = y + item_h * 0.5;
+                    if let Some(line) = rounded_rect(pad, ly, content_w, 1.0, 0.0) {
+                        fill_path(pm, &line, self.palette.border);
+                    }
+                }
+                PluginItem::Progress {
+                    label,
+                    value,
+                    left_text,
+                    right_text,
+                    footnote,
+                } => {
+                    let card_h = item_h - 6.0 * s;
+                    self.draw_subcard(pm, pad, y, content_w, card_h);
+                    let inner_x = pad + 10.0 * s;
+                    let inner_w = (content_w - 20.0 * s).max(20.0 * s);
+                    let mut py = y + 8.0 * s;
+
+                    let l_fit = fit_ellipsis(label, 11.5 * s, FontKind::Medium, inner_w);
+                    draw_text(pm, &l_fit, inner_x, py, 11.5 * s, FontKind::Medium, self.palette.text);
+                    py += 17.0 * s;
+
+                    let track_h = 6.5 * s;
+                    let track_r = track_h * 0.5;
+                    if let Some(track) = rounded_rect(inner_x, py, inner_w, track_h, track_r) {
+                        fill_path(pm, &track, self.track_bg());
+                    }
+                    let v = value.clamp(0.0, 1.0);
+                    if v > 0.0 {
+                        let fill_w = (inner_w * v).max(track_h * 0.85).min(inner_w);
+                        if let Some(fill) = rounded_rect(inner_x, py, fill_w, track_h, track_r) {
+                            fill_path(pm, &fill, self.plugin_progress_color(v));
+                        }
+                    }
+                    py += track_h + 4.5 * s;
+
+                    if !left_text.is_empty() || !right_text.is_empty() {
+                        let rw = if right_text.is_empty() {
+                            0.0
+                        } else {
+                            measure(right_text, 10.5 * s, FontKind::Regular).0
+                        };
+                        if !left_text.is_empty() {
+                            let lmax = (inner_w - if rw > 0.0 { rw + 8.0 * s } else { 0.0 })
+                                .max(20.0 * s);
+                            let lf = fit_ellipsis(left_text, 10.5 * s, FontKind::Regular, lmax);
+                            draw_text(
+                                pm,
+                                &lf,
+                                inner_x,
+                                py,
+                                10.5 * s,
+                                FontKind::Regular,
+                                self.palette.text_dim,
+                            );
+                        }
+                        if !right_text.is_empty() {
+                            draw_text(
+                                pm,
+                                right_text,
+                                inner_x + inner_w - rw,
+                                py,
+                                10.5 * s,
+                                FontKind::Regular,
+                                self.palette.text_dim,
+                            );
+                        }
+                        py += 15.0 * s;
+                    }
+
+                    if let Some(ref note) = footnote {
+                        if !note.is_empty() {
+                            let mut note_col = self.palette.text_dim;
+                            note_col.set_alpha(0.75);
+                            let nf = fit_ellipsis(note, 10.0 * s, FontKind::Regular, inner_w);
+                            draw_text(pm, &nf, inner_x, py, 10.0 * s, FontKind::Regular, note_col);
+                        }
+                    }
+                }
+                PluginItem::Row {
+                    icon,
+                    label,
+                    right_text,
+                } => {
+                    let row_h = 24.0 * s;
+                    let mut lx = pad + 4.0 * s;
+                    let ic_sz = 14.0 * s;
+                    if let Some(ref ic) = icon {
+                        if !ic.trim().is_empty() {
+                            plugins::draw_plugin_icon(
+                                pm,
+                                ic,
+                                &plugin.dir,
+                                true,
+                                lx,
+                                y + (row_h - ic_sz) * 0.5,
+                                ic_sz,
+                                self.palette.text_dim,
+                                None,
+                            );
+                            lx += ic_sz + 8.0 * s;
+                        }
+                    }
+                    let rw = if right_text.is_empty() {
+                        0.0
+                    } else {
+                        measure(right_text, 11.5 * s, FontKind::Regular).0 + 8.0 * s
+                    };
+                    let lmax = (pad + content_w - 4.0 * s - lx - rw).max(20.0 * s);
+                    let lf = fit_ellipsis(label, 12.0 * s, FontKind::Regular, lmax);
+                    let (_, lh) = measure(&lf, 12.0 * s, FontKind::Regular);
+                    draw_text(
+                        pm,
+                        &lf,
+                        lx,
+                        y + (row_h - lh) * 0.5,
+                        12.0 * s,
+                        FontKind::Regular,
+                        self.palette.text,
+                    );
+                    if !right_text.is_empty() {
+                        let (raw_rw, rh) = measure(right_text, 11.5 * s, FontKind::Regular);
+                        draw_text(
+                            pm,
+                            right_text,
+                            pad + content_w - 4.0 * s - raw_rw,
+                            y + (row_h - rh) * 0.5,
+                            11.5 * s,
+                            FontKind::Regular,
+                            self.palette.text_dim,
+                        );
+                    }
+                }
+                PluginItem::Action {
+                    icon,
+                    label,
+                    open_url,
+                    action_id,
+                } => {
+                    let act_h = 28.0 * s;
+                    let mut lx = pad + 8.0 * s;
+                    let ic_sz = 14.0 * s;
+                    if let Some(ref ic) = icon {
+                        if !ic.trim().is_empty() {
+                            plugins::draw_plugin_icon(
+                                pm,
+                                ic,
+                                &plugin.dir,
+                                true,
+                                lx,
+                                y + (act_h - ic_sz) * 0.5,
+                                ic_sz,
+                                self.palette.text_dim,
+                                None,
+                            );
+                            lx += ic_sz + 8.0 * s;
+                        }
+                    }
+                    let right_res = if open_url.is_some() { 16.0 * s } else { 8.0 * s };
+                    let lmax = (pad + content_w - lx - right_res).max(20.0 * s);
+                    let lf = fit_ellipsis(label, 12.0 * s, FontKind::Medium, lmax);
+                    let (_, lh) = measure(&lf, 12.0 * s, FontKind::Medium);
+                    draw_text(
+                        pm,
+                        &lf,
+                        lx,
+                        y + (act_h - lh) * 0.5,
+                        12.0 * s,
+                        FontKind::Medium,
+                        self.palette.text,
+                    );
+                    if open_url.is_some() {
+                        draw_chevron(
+                            pm,
+                            pad + content_w - 10.0 * s,
+                            y + act_h * 0.5,
+                            s * 0.85,
+                            false,
+                            self.palette.text_dim,
+                        );
+                    }
+                    self.push_hit(
+                        pad,
+                        y,
+                        pad + content_w,
+                        y + act_h,
+                        7.0 * s,
+                        true,
+                        HitAction::PluginAction {
+                            plugin_id: plugin.id.clone(),
+                            open_url: open_url.clone(),
+                            action_id: action_id.clone(),
+                        },
+                    );
+                }
+            }
+
+            y += item_h;
+        }
+
+        // Subtle scrollbar indicator when items overflow
+        if needs_scroll && drawn_count > 0 {
+            let track_x = wf - pad + 1.0 * s;
+            let track_y = if has_tabs { pad + 40.0 * s } else { pad }
+                + if plugin.last_error.is_some() {
+                    28.0 * s
+                } else {
+                    0.0
+                };
+            let track_h = (body_bottom - track_y).max(24.0 * s);
+            let frac_vis = (drawn_count as f32 / items.len() as f32).clamp(0.15, 1.0);
+            let thumb_h = (track_h * frac_vis).max(16.0 * s);
+            let pos_frac = self.scroll_offset as f32 / max_off.max(1) as f32;
+            let thumb_y = track_y + (track_h - thumb_h) * pos_frac;
+            if let Some(thumb) = rounded_rect(track_x, thumb_y, 3.0 * s, thumb_h, 1.5 * s) {
+                let col = if self.palette.is_dark {
+                    Color::from_rgba8(255, 255, 255, 68)
+                } else {
+                    Color::from_rgba8(0, 0, 0, 56)
+                };
+                fill_path(pm, &thumb, col);
+            }
+        }
     }
+}
+
+fn plugin_item_height_dip(item: &PluginItem) -> f32 {
+    match item {
+        PluginItem::Header { subtitle, .. } => {
+            if subtitle.is_empty() {
+                26.0
+            } else {
+                38.0
+            }
+        }
+        PluginItem::Divider => 11.0,
+        PluginItem::Progress {
+            left_text,
+            right_text,
+            footnote,
+            ..
+        } => {
+            let mut h = 8.0 + 17.0 + 11.0 + 8.0; // pad + label + bar + bottom pad
+            if !left_text.is_empty() || !right_text.is_empty() {
+                h += 15.0;
+            }
+            if footnote.as_deref().is_some_and(|s| !s.is_empty()) {
+                h += 14.0;
+            }
+            h + 6.0 // trailing gap
+        }
+        PluginItem::Row { .. } => 26.0,
+        PluginItem::Action { .. } => 30.0,
+    }
+}
+
+fn compute_plugin_flyout_height_dip(
+    plugin: &PluginSnapshot,
+    active_tab_idx: usize,
+    max_h_dip: f32,
+) -> f32 {
+    let pad: f32 = 12.0;
+    if plugin.payload.is_none() {
+        // Header (24) + divider (10) + status (24) + divider (6) + Refresh action (28)
+        return (pad * 2.0 + 92.0).min(max_h_dip);
+    }
+
+    let popover = plugin.payload.as_ref().and_then(|pl| pl.popover.as_ref());
+    let has_tabs = popover.is_some_and(|p| !p.tabs.is_empty());
+    let mut h = pad * 2.0;
+    if has_tabs {
+        h += 40.0; // tab bar (30) + gap (10)
+    }
+    if plugin.last_error.is_some() {
+        h += 28.0; // error banner (20) + gap (8)
+    }
+
+    let items: &[PluginItem] = match popover {
+        Some(pop) if has_tabs => {
+            let idx = active_tab_idx.min(pop.tabs.len() - 1);
+            &pop.tabs[idx].items
+        }
+        Some(pop) => &pop.items,
+        None => &[],
+    };
+
+    if items.is_empty() {
+        if !has_tabs {
+            h += 24.0;
+        }
+        h += 24.0 + 28.0;
+    } else {
+        for item in items {
+            h += plugin_item_height_dip(item);
+        }
+    }
+
+    h.clamp(80.0, max_h_dip)
+}
+
+fn max_plugin_scroll_offset(items: &[PluginItem], avail_h_dip: f32) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let total: f32 = items.iter().map(plugin_item_height_dip).sum();
+    if total <= avail_h_dip + 1.0 {
+        return 0;
+    }
+    let mut acc = 0.0;
+    let mut start = items.len();
+    for (idx, item) in items.iter().enumerate().rev() {
+        let ih = plugin_item_height_dip(item);
+        if acc + ih <= avail_h_dip + 1.0 || start == items.len() {
+            acc += ih;
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    start
 }
 
 fn visible_wifi_rows(snap: &SystemSnapshot) -> usize {
@@ -2972,6 +3540,7 @@ fn draw_check_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
 }
 
 /// Smoothly adapts predominantly monochrome tray icons to remain legible on light or dark flyout surfaces.
+#[cfg(test)]
 fn adapt_icon_for_bg(src: &Pixmap, is_dark_bg: bool) -> Option<Pixmap> {
     let mut total_w = 0.0_f32;
     let mut neutral_w = 0.0_f32;
@@ -3769,12 +4338,33 @@ fn dispatch_action(action: HitAction) {
                 }
             });
         }
-        HitAction::AppTrayIcon { key, rect } => {
-            systray::send_click(key, TrayClickKind::Left, rect);
+        HitAction::SelectPluginTab { plugin_id, tab_idx } => {
+            FLYOUT.with(|f| {
+                if let Ok(mut g) = f.try_borrow_mut() {
+                    if let Some(s) = g.as_mut() {
+                        s.plugin_tabs.insert(plugin_id, tab_idx);
+                        s.scroll_offset = 0;
+                        s.hovered_idx = None;
+                        s.render();
+                    }
+                }
+            });
         }
-        HitAction::RefreshAppTray => {
-            systray::refresh();
-            on_systray_updated();
+        HitAction::PluginAction {
+            plugin_id,
+            open_url,
+            action_id,
+        } => {
+            if let Some(url) = open_url {
+                plugins::open_plugin_url(&url);
+                hide();
+            } else if let Some(aid) = action_id {
+                if aid == "refresh" {
+                    plugins::trigger_refresh(&plugin_id);
+                } else {
+                    plugins::trigger_action(&plugin_id, &aid);
+                }
+            }
         }
         HitAction::OpenUri(uri) => {
             hide();
@@ -3979,12 +4569,8 @@ unsafe extern "system" fn flyout_wndproc(
                         on_sysctrl_updated();
                     }
                     Some(FlyoutKind::Battery) => sysctrl::request_battery_refresh(),
-                    Some(FlyoutKind::AppTray) => {
-                        if systray::prune_dead() {
-                            on_systray_updated();
-                        }
-                    }
                     Some(FlyoutKind::Calendar) => on_sysctrl_updated(),
+                    Some(FlyoutKind::Plugin(_)) => {}
                     None => {}
                 }
             }
@@ -4124,50 +4710,7 @@ unsafe extern "system" fn flyout_wndproc(
                     .map(|h| h.action.clone())
             });
             if let Some(action) = act {
-                match action {
-                    HitAction::AppTrayIcon { key, rect } => {
-                        systray::send_click(key, TrayClickKind::DoubleLeft, rect);
-                    }
-                    other => dispatch_action(other),
-                }
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let mx = (lparam.0 as i16) as f32;
-            let my = ((lparam.0 >> 16) as i16) as f32;
-            let act = FLYOUT.with(|f| {
-                let Ok(g) = f.try_borrow() else {
-                    return None;
-                };
-                let s = g.as_ref()?;
-                s.hits
-                    .iter()
-                    .rev()
-                    .find(|h| mx >= h.x0 && mx <= h.x1 && my >= h.y0 && my <= h.y1)
-                    .map(|h| h.action.clone())
-            });
-            if let Some(HitAction::AppTrayIcon { key, rect }) = act {
-                systray::send_click(key, TrayClickKind::Right, rect);
-            }
-            LRESULT(0)
-        }
-        WM_MBUTTONUP => {
-            let mx = (lparam.0 as i16) as f32;
-            let my = ((lparam.0 >> 16) as i16) as f32;
-            let act = FLYOUT.with(|f| {
-                let Ok(g) = f.try_borrow() else {
-                    return None;
-                };
-                let s = g.as_ref()?;
-                s.hits
-                    .iter()
-                    .rev()
-                    .find(|h| mx >= h.x0 && mx <= h.x1 && my >= h.y0 && my <= h.y1)
-                    .map(|h| h.action.clone())
-            });
-            if let Some(HitAction::AppTrayIcon { key, rect }) = act {
-                systray::send_click(key, TrayClickKind::Middle, rect);
+                dispatch_action(action);
             }
             LRESULT(0)
         }
@@ -4192,7 +4735,7 @@ unsafe extern "system" fn flyout_wndproc(
                                 FlyoutKind::Wifi
                                     | FlyoutKind::Bluetooth
                                     | FlyoutKind::Volume
-                                    | FlyoutKind::AppTray
+                                    | FlyoutKind::Plugin(_)
                             )
                         ) {
                             if delta < 0 {

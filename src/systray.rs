@@ -1,10 +1,16 @@
+use crate::config;
 use crate::gfx::icons;
 use crate::msg::WM_APP_SYSTRAY_UPDATED;
 use crate::taskbar;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 use tiny_skia::Pixmap;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -16,7 +22,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
@@ -25,25 +31,30 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GetCursorPos, GetIconInfo, GetWindowThreadProcessId, IsWindow, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW,
-    SetWindowPos, ASFW_ANY, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSGFLT_ALLOW,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COMMAND,
-    WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, FindWindowExW, GetCursorPos, GetIconInfo, GetWindowThreadProcessId, IsWindow,
+    KillTimer, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetTimer, SetWindowPos, ASFW_ANY, HWND_BROADCAST, HWND_MESSAGE,
+    HWND_TOPMOST, ICONINFO, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_COMMAND, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const SHELLTRAYDATA_MAGIC: u32 = 0x34753423;
 const NIN_SELECT: u32 = 0x0400;
 const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_APP_LIMIT: u32 = 0x8000;
+const TIMER_SNAPSHOT_DEBOUNCE: usize = 1;
+const SNAPSHOT_DEBOUNCE_MS: u32 = 300;
+const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
 static PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static LAST_SELF_BROADCAST_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_ICON_KEY: AtomicU64 = AtomicU64::new(1);
+static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct TrayAppIcon {
@@ -55,8 +66,21 @@ pub struct TrayAppIcon {
     pub callback_msg: u32,
     pub version: u32,
     pub tooltip: String,
+    pub app_id: String,
+    pub exe_path: Option<String>,
+    pub display_name: String,
     pub hidden: bool,
     pub icon: Pixmap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeTrayEntry {
+    pub app_id: String,
+    pub display_name: String,
+    pub tooltip: String,
+    pub exe_path: Option<String>,
+    pub icon_cache_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,11 +189,11 @@ pub fn init(core_hwnd: HWND) -> Result<(), String> {
         let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
         if tb_msg != 0 {
             let _ = ChangeWindowMessageFilterEx(proxy_hwnd, tb_msg, MSGFLT_ALLOW, None);
-            LAST_SELF_BROADCAST_MS.store(GetTickCount64(), Ordering::Release);
-            let _ = SendNotifyMessageW(HWND_BROADCAST, tb_msg, WPARAM(0), LPARAM(0));
+            broadcast_taskbar_created(tb_msg);
         }
     }
 
+    schedule_snapshot_write();
     log::info!("Systray proxy initialized");
     Ok(())
 }
@@ -179,6 +203,7 @@ pub fn destroy() {
     if raw != 0 {
         let hwnd = HWND(raw as *mut c_void);
         unsafe {
+            let _ = KillTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE);
             let _ = DestroyWindow(hwnd);
         }
     }
@@ -208,16 +233,40 @@ pub fn on_explorer_restarted() {
     }
 }
 
-pub fn refresh() {
-    let pruned = prune_dead();
+fn broadcast_taskbar_created(tb_msg: u32) {
+    if tb_msg == 0 {
+        return;
+    }
     raise_proxy_topmost();
-    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
-    if tb_msg != 0 {
-        unsafe {
-            LAST_SELF_BROADCAST_MS.store(GetTickCount64(), Ordering::Release);
-            let _ = SendNotifyMessageW(HWND_BROADCAST, tb_msg, WPARAM(0), LPARAM(0));
+    unsafe {
+        LAST_SELF_BROADCAST_MS.store(GetTickCount64(), Ordering::Release);
+        let _ = SendNotifyMessageW(HWND_BROADCAST, tb_msg, WPARAM(0), LPARAM(0));
+
+        let self_pid = GetCurrentProcessId();
+        let mut cur = HWND::default();
+        for _ in 0..4096 {
+            let Ok(next) = FindWindowExW(HWND_MESSAGE, cur, None, None) else {
+                break;
+            };
+            if next.is_invalid() {
+                break;
+            }
+            cur = next;
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(next, Some(&mut pid));
+            if pid == self_pid {
+                continue;
+            }
+            let _ = SendNotifyMessageW(next, tb_msg, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+pub fn refresh() {
+    let pruned = prune_dead();
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    broadcast_taskbar_created(tb_msg);
+    schedule_snapshot_write();
     if pruned {
         notify_updated();
     }
@@ -233,6 +282,9 @@ pub fn prune_dead() -> bool {
             .retain(|item| unsafe { IsWindow(item.hwnd).as_bool() });
         g.icons.len() != before
     });
+    if removed {
+        schedule_snapshot_write();
+    }
     removed
 }
 
@@ -249,6 +301,68 @@ pub fn snapshot() -> Vec<TrayAppIcon> {
     })
 }
 
+#[allow(dead_code)]
+pub fn icon_by_key(key: u64) -> Option<TrayAppIcon> {
+    STORE.with(|s| {
+        let Ok(g) = s.try_borrow() else {
+            return None;
+        };
+        g.icons
+            .iter()
+            .find(|item| item.key == key && unsafe { IsWindow(item.hwnd).as_bool() })
+            .cloned()
+    })
+}
+
+pub fn load_runtime_tray_snapshot() -> Vec<RuntimeTrayEntry> {
+    let path = runtime_tray_path();
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RuntimeTrayEntry>>(&text).unwrap_or_default()
+}
+
+pub fn derive_app_id(
+    has_guid: bool,
+    guid: &[u8; 16],
+    exe_path: Option<&str>,
+    uid: u32,
+    tooltip: &str,
+) -> String {
+    if has_guid && guid.iter().any(|&b| b != 0) {
+        let mut hex = String::with_capacity(32);
+        for b in guid {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return format!("guid:{hex}");
+    }
+    if let Some(filename) = exe_path
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("exe:{}:{uid}", filename.to_ascii_lowercase());
+    }
+    if let Some(first_line) = first_non_empty_line(tooltip) {
+        return format!("tip:{}", first_line.to_ascii_lowercase());
+    }
+    format!("uid:{uid}")
+}
+
+pub fn derive_display_name(tooltip: &str, exe_path: Option<&str>) -> String {
+    if let Some(line) = first_non_empty_line(tooltip) {
+        if line.chars().any(|c| c.is_alphanumeric()) {
+            return truncate_chars(line, MAX_DISPLAY_NAME_CHARS);
+        }
+    }
+    if let Some(stem) = exe_path.and_then(format_exe_stem) {
+        return truncate_chars(&stem, MAX_DISPLAY_NAME_CHARS);
+    }
+    "Tray App".to_string()
+}
+
+#[allow(dead_code)]
 pub fn set_anchor_rect(rect: RECT) {
     STORE.with(|s| {
         if let Ok(mut g) = s.try_borrow_mut() {
@@ -392,6 +506,206 @@ fn notify_updated() {
     }
 }
 
+fn runtime_tray_path() -> PathBuf {
+    config::app_data_dir().join("runtime_tray.json")
+}
+
+fn tray_cache_dir() -> PathBuf {
+    config::app_data_dir().join("tray_cache")
+}
+
+fn schedule_snapshot_write() {
+    let raw = PROXY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE, SNAPSHOT_DEBOUNCE_MS, None);
+        }
+    }
+}
+
+struct PendingSnapshotItem {
+    app_id: String,
+    display_name: String,
+    tooltip: String,
+    exe_path: Option<String>,
+    icon: Pixmap,
+}
+
+fn flush_runtime_tray_snapshot() {
+    let items: Vec<PendingSnapshotItem> = snapshot()
+        .into_iter()
+        .map(|it| PendingSnapshotItem {
+            app_id: it.app_id,
+            display_name: it.display_name,
+            tooltip: it.tooltip,
+            exe_path: it.exe_path,
+            icon: it.icon,
+        })
+        .collect();
+
+    let gen = SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new()
+        .name("tray-snapshot".to_string())
+        .spawn(move || {
+            let Ok(_guard) = SNAPSHOT_WRITE_LOCK.lock() else {
+                return;
+            };
+            if SNAPSHOT_GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
+            write_runtime_tray_snapshot(&items);
+        });
+}
+
+fn fnv1a_64_pixmap(pm: &Pixmap) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in pm.width().to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for b in pm.height().to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for &b in pm.data() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn write_runtime_tray_snapshot(items: &[PendingSnapshotItem]) {
+    let app_dir = config::app_data_dir();
+    if let Err(e) = fs::create_dir_all(&app_dir) {
+        log::warn!("Failed to create Canopy app data dir for tray snapshot: {e}");
+        return;
+    }
+    let cache_dir = tray_cache_dir();
+    if let Err(e) = fs::create_dir_all(&cache_dir) {
+        log::warn!("Failed to create tray_cache dir: {e}");
+    }
+
+    let mut active_files = HashSet::new();
+    let mut entries = Vec::with_capacity(items.len());
+
+    for item in items {
+        let resized = if item.icon.width() == 32 && item.icon.height() == 32 {
+            None
+        } else {
+            resample_pixmap_box(&item.icon, 32, 32)
+        };
+        let pm = resized.as_ref().unwrap_or(&item.icon);
+        let hash = fnv1a_64_pixmap(pm);
+        let file_name = format!("{hash:016x}.png");
+        let file_path = cache_dir.join(&file_name);
+
+        let exists = fs::metadata(&file_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        let ok = if exists {
+            true
+        } else {
+            match pm.save_png(&file_path) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("Failed to cache tray icon PNG {}: {e}", file_path.display());
+                    false
+                }
+            }
+        };
+
+        let icon_cache_path = if ok {
+            active_files.insert(file_name);
+            Some(file_path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        entries.push(RuntimeTrayEntry {
+            app_id: item.app_id.clone(),
+            display_name: item.display_name.clone(),
+            tooltip: item.tooltip.clone(),
+            exe_path: item.exe_path.clone(),
+            icon_cache_path,
+        });
+    }
+
+    if let Ok(dir_entries) = fs::read_dir(&cache_dir) {
+        for entry in dir_entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !active_files.contains(name) {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    let json = match serde_json::to_string_pretty(&entries) {
+        Ok(j) => j,
+        Err(e) => {
+            log::warn!("Failed to serialize runtime_tray.json: {e}");
+            return;
+        }
+    };
+
+    let tmp_path = app_dir.join("runtime_tray.json.tmp");
+    let final_path = runtime_tray_path();
+    if let Err(e) = fs::write(&tmp_path, json) {
+        log::warn!("Failed to write runtime_tray.json.tmp: {e}");
+        return;
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        log::warn!("Failed to replace runtime_tray.json: {e}");
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn first_non_empty_line(s: &str) -> Option<&str> {
+    s.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out.push('…');
+    out
+}
+
+fn format_exe_stem(exe_path: &str) -> Option<String> {
+    let stem = Path::new(exe_path).file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let replaced = stem.replace(['_', '-'], " ");
+    let words: Vec<String> = replaced
+        .split_whitespace()
+        .filter_map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+        })
+        .collect();
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
+}
+
 #[inline]
 fn pack_u16(lo: i32, hi: i32) -> usize {
     ((lo as u16) as usize) | (((hi as u16) as usize) << 16)
@@ -455,26 +769,14 @@ fn query_exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn fallback_name_for_hwnd(hwnd: HWND) -> String {
-    if let Some(path) = query_exe_path(hwnd) {
-        if let Some(stem) = Path::new(&path).file_stem().and_then(|s| s.to_str()) {
-            let mut chars = stem.chars();
-            if let Some(first) = chars.next() {
-                return format!("{}{}", first.to_uppercase(), chars.as_str());
-            }
-        }
-    }
-    "Tray App".to_string()
-}
-
-fn exe_icon_for_hwnd(hwnd: HWND, tooltip: &str) -> Pixmap {
-    if let Some(path) = query_exe_path(hwnd) {
+fn exe_icon_for_path(exe_path: Option<&str>, tooltip: &str) -> Pixmap {
+    if let Some(path) = exe_path {
         let fallback = if tooltip.is_empty() {
-            fallback_name_for_hwnd(hwnd)
+            derive_display_name("", Some(path))
         } else {
             tooltip.to_string()
         };
-        return icons::get_icon(&path, &fallback);
+        return icons::get_icon(path, &fallback);
     }
     let fallback = if tooltip.is_empty() {
         "T".to_string()
@@ -657,6 +959,12 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         return false;
     }
 
+    let queried_exe_path = if dw_message == NIM_ADD.0 || dw_message == NIM_MODIFY.0 {
+        query_exe_path(parsed.hwnd)
+    } else {
+        None
+    };
+
     let extracted_pixmap = if (dw_message == NIM_ADD.0 || dw_message == NIM_MODIFY.0)
         && (parsed.flags & NIF_ICON.0) != 0
         && parsed.hicon_raw != 0
@@ -664,7 +972,7 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         hicon_to_pixmap(windows::Win32::UI::WindowsAndMessaging::HICON(
             parsed.hicon_raw as *mut c_void,
         ))
-        .map(|pm| upgrade_tray_icon_if_matching(pm, parsed.hwnd))
+        .map(|pm| upgrade_tray_icon_if_matching(pm, queried_exe_path.as_deref()))
     } else {
         None
     };
@@ -673,9 +981,9 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         && (parsed.flags & NIF_GUID.0) != 0
         && parsed.guid.iter().any(|&b| b != 0);
 
-    let changed = STORE.with(|s| {
+    let (changed, snapshot_dirty) = STORE.with(|s| {
         let Ok(mut g) = s.try_borrow_mut() else {
-            return false;
+            return (false, false);
         };
 
         let existing_idx = g
@@ -695,9 +1003,9 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
         if dw_message == NIM_DELETE.0 {
             if let Some(idx) = existing_idx {
                 g.icons.remove(idx);
-                return true;
+                return (true, true);
             }
-            return false;
+            return (false, false);
         }
 
         if dw_message == NIM_SETVERSION.0 {
@@ -705,9 +1013,9 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                 if parsed.has_version_field {
                     g.icons[idx].version = parsed.version;
                 }
-                return true;
+                return (true, false);
             }
-            return false;
+            return (false, false);
         }
 
         if dw_message == NIM_ADD.0 || dw_message == NIM_MODIFY.0 {
@@ -719,11 +1027,32 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                     item.guid = parsed.guid;
                     item.has_guid = true;
                 }
+                if let Some(exe) = queried_exe_path {
+                    item.exe_path = Some(exe);
+                }
                 if (parsed.flags & NIF_MESSAGE.0) != 0 {
                     item.callback_msg = parsed.callback_msg;
                 }
-                if (parsed.flags & NIF_TIP.0) != 0 && !parsed.tooltip.is_empty() {
+                let tip_updated = (parsed.flags & NIF_TIP.0) != 0 && !parsed.tooltip.is_empty();
+                let had_synthetic_tip = !tip_updated && item.app_id.starts_with("uid:");
+                if tip_updated {
                     item.tooltip = parsed.tooltip;
+                }
+                let tip_for_derive = if had_synthetic_tip {
+                    ""
+                } else {
+                    item.tooltip.as_str()
+                };
+                item.display_name = derive_display_name(tip_for_derive, item.exe_path.as_deref());
+                item.app_id = derive_app_id(
+                    item.has_guid,
+                    &item.guid,
+                    item.exe_path.as_deref(),
+                    item.uid,
+                    tip_for_derive,
+                );
+                if had_synthetic_tip {
+                    item.tooltip = item.display_name.clone();
                 }
                 if (parsed.flags & NIF_STATE.0) != 0 && (parsed.state_mask & NIS_HIDDEN.0) != 0 {
                     item.hidden = (parsed.state & NIS_HIDDEN.0) != 0;
@@ -731,15 +1060,25 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                 if let Some(pm) = extracted_pixmap {
                     item.icon = pm;
                 }
-                return true;
+                return (true, true);
             } else {
-                let tooltip = if (parsed.flags & NIF_TIP.0) != 0 && !parsed.tooltip.is_empty() {
-                    parsed.tooltip
+                let raw_tip = if (parsed.flags & NIF_TIP.0) != 0 && !parsed.tooltip.is_empty() {
+                    Some(parsed.tooltip)
                 } else {
-                    fallback_name_for_hwnd(parsed.hwnd)
+                    None
                 };
+                let tip_ref = raw_tip.as_deref().unwrap_or("");
+                let display_name = derive_display_name(tip_ref, queried_exe_path.as_deref());
+                let app_id = derive_app_id(
+                    has_guid,
+                    &parsed.guid,
+                    queried_exe_path.as_deref(),
+                    parsed.uid,
+                    tip_ref,
+                );
+                let tooltip = raw_tip.unwrap_or_else(|| display_name.clone());
                 let icon = extracted_pixmap
-                    .unwrap_or_else(|| exe_icon_for_hwnd(parsed.hwnd, &tooltip));
+                    .unwrap_or_else(|| exe_icon_for_path(queried_exe_path.as_deref(), &tooltip));
                 let hidden = (parsed.flags & NIF_STATE.0) != 0
                     && (parsed.state_mask & NIS_HIDDEN.0) != 0
                     && (parsed.state & NIS_HIDDEN.0) != 0;
@@ -758,16 +1097,22 @@ fn handle_notify_icon_copydata(bytes: &[u8]) -> bool {
                     callback_msg,
                     version: 0,
                     tooltip,
+                    app_id,
+                    exe_path: queried_exe_path,
+                    display_name,
                     hidden,
                     icon,
                 });
-                return true;
+                return (true, true);
             }
         }
 
-        false
+        (false, false)
     });
 
+    if snapshot_dirty {
+        schedule_snapshot_write();
+    }
     if changed {
         notify_updated();
     }
@@ -1055,6 +1400,12 @@ unsafe extern "system" fn systray_proxy_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_TIMER && wparam.0 == TIMER_SNAPSHOT_DEBOUNCE {
+        let _ = KillTimer(hwnd, TIMER_SNAPSHOT_DEBOUNCE);
+        flush_runtime_tray_snapshot();
+        return LRESULT(0);
+    }
+
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let cds = &*(lparam.0 as *const COPYDATASTRUCT);
         if cds.dwData == 1 {
@@ -1280,17 +1631,17 @@ fn should_upgrade_to_hires(tray: &Pixmap, exe: &Pixmap) -> bool {
     mean_diff <= 0.18 && badge_frac <= 0.06
 }
 
-fn upgrade_tray_icon_if_matching(tray_pm: Pixmap, hwnd: HWND) -> Pixmap {
+fn upgrade_tray_icon_if_matching(tray_pm: Pixmap, exe_path: Option<&str>) -> Pixmap {
     if tray_pm.width() >= 32 && tray_pm.height() >= 32 {
         return tray_pm;
     }
-    let Some(exe_path) = query_exe_path(hwnd) else {
+    let Some(exe_path) = exe_path else {
         return tray_pm;
     };
-    if is_generic_host_exe(&exe_path) {
+    if is_generic_host_exe(exe_path) {
         return tray_pm;
     }
-    let Some(exe_pm) = icons::get_exe_icon_opt(&exe_path) else {
+    let Some(exe_pm) = icons::get_exe_icon_opt(exe_path) else {
         return tray_pm;
     };
     if exe_pm.width() > tray_pm.width()
@@ -1376,5 +1727,75 @@ mod tests {
             }
         }
         assert!(!should_upgrade_to_hires(&bar_tray, &exe));
+    }
+
+    #[test]
+    fn derive_app_id_precedence_and_normalization() {
+        let guid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        assert_eq!(
+            derive_app_id(true, &guid, Some(r"C:\Apps\Discord.exe"), 7, "Discord"),
+            "guid:0123456789abcdeffedcba9876543210"
+        );
+
+        let zero_guid = [0u8; 16];
+        assert_eq!(
+            derive_app_id(true, &zero_guid, Some(r"C:\Apps\Discord.EXE"), 42, "Discord"),
+            "exe:discord.exe:42"
+        );
+
+        assert_eq!(
+            derive_app_id(false, &zero_guid, None, 9, "\n  My Tray Tool\nExtra Line  "),
+            "tip:my tray tool"
+        );
+
+        assert_eq!(derive_app_id(false, &zero_guid, None, 13, "   \n  "), "uid:13");
+    }
+
+    #[test]
+    fn derive_display_name_fallbacks_and_truncation() {
+        assert_eq!(
+            derive_display_name("\n  Spotify Premium\nNow Playing  ", Some(r"C:\Apps\spotify.exe")),
+            "Spotify Premium"
+        );
+
+        assert_eq!(
+            derive_display_name("---", Some(r"C:\Apps\my_cool-app.exe")),
+            "My Cool App"
+        );
+        assert_eq!(
+            derive_display_name("", Some(r"C:\Apps\discord.exe")),
+            "Discord"
+        );
+
+        assert_eq!(derive_display_name("   ", None), "Tray App");
+
+        let long_tip = "A".repeat(80);
+        let truncated = derive_display_name(&long_tip, None);
+        assert_eq!(truncated.chars().count(), MAX_DISPLAY_NAME_CHARS);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn runtime_tray_entry_serde_camel_case_round_trip() {
+        let entry = RuntimeTrayEntry {
+            app_id: "exe:discord.exe:1".to_string(),
+            display_name: "Discord".to_string(),
+            tooltip: "Discord - Voice Connected".to_string(),
+            exe_path: Some(r"C:\Apps\Discord.exe".to_string()),
+            icon_cache_path: Some(r"C:\Users\u\AppData\Roaming\Canopy\tray_cache\abc.png".to_string()),
+        };
+
+        let json = serde_json::to_string(&entry).expect("serialize RuntimeTrayEntry");
+        assert!(json.contains("\"appId\""));
+        assert!(json.contains("\"displayName\""));
+        assert!(json.contains("\"exePath\""));
+        assert!(json.contains("\"iconCachePath\""));
+
+        let decoded: RuntimeTrayEntry =
+            serde_json::from_str(&json).expect("deserialize RuntimeTrayEntry");
+        assert_eq!(decoded, entry);
     }
 }

@@ -47,6 +47,46 @@ pub struct DockConfig {
     pub position: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TrayVisibility {
+    MenuBar,
+    #[default]
+    #[serde(alias = "appTray")]
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TrayIconStyle {
+    #[default]
+    AutoMono,
+    Original,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrayAppRule {
+    pub visibility: TrayVisibility,
+    pub icon_style: TrayIconStyle,
+    pub custom_icon: Option<String>,
+    #[serde(default = "default_true")]
+    pub custom_icon_template: bool,
+    pub label: Option<String>,
+}
+
+impl Default for TrayAppRule {
+    fn default() -> Self {
+        Self {
+            visibility: TrayVisibility::default(),
+            icon_style: TrayIconStyle::default(),
+            custom_icon: None,
+            custom_icon_template: true,
+            label: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MenuBarConfig {
@@ -62,9 +102,15 @@ pub struct MenuBarConfig {
     #[serde(default = "default_true")]
     pub show_wifi: bool,
     #[serde(default = "default_true")]
-    pub show_app_tray: bool,
-    #[serde(default = "default_true")]
     pub show_battery: bool,
+    #[serde(default)]
+    pub tray_rules: HashMap<String, TrayAppRule>,
+    #[serde(default)]
+    pub pinned_tray_order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub plugins_enabled: bool,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -187,9 +233,75 @@ impl Default for MenuBarConfig {
             show_bluetooth: false,
             show_volume: false,
             show_wifi: true,
-            show_app_tray: true,
             show_battery: true,
+            tray_rules: HashMap::new(),
+            pinned_tray_order: Vec::new(),
+            plugins_enabled: true,
+            disabled_plugins: Vec::new(),
         }
+    }
+}
+
+impl MenuBarConfig {
+    pub fn tray_rule(&self, app_id: &str) -> Option<&TrayAppRule> {
+        let low = app_id.to_ascii_lowercase();
+        self.tray_rules
+            .get(&low)
+            .or_else(|| {
+                self.tray_rules
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(app_id))
+                    .map(|(_, v)| v)
+            })
+    }
+
+    pub fn tray_visibility(&self, app_id: &str) -> TrayVisibility {
+        self.tray_rule(app_id)
+            .map(|r| r.visibility)
+            .unwrap_or(TrayVisibility::Hidden)
+    }
+
+    pub fn tray_icon_style(&self, app_id: &str) -> TrayIconStyle {
+        self.tray_rule(app_id)
+            .map(|r| r.icon_style)
+            .unwrap_or(TrayIconStyle::AutoMono)
+    }
+
+    pub fn set_tray_visibility(&mut self, app_id: &str, vis: TrayVisibility, label: Option<String>) {
+        let key = app_id.to_ascii_lowercase();
+        let existing = if self.tray_rules.contains_key(&key) {
+            None
+        } else {
+            self.tray_rules
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(app_id))
+                .cloned()
+        };
+        let mut rule = existing
+            .as_deref()
+            .and_then(|k| self.tray_rules.remove(k))
+            .unwrap_or_else(|| self.tray_rules.remove(&key).unwrap_or_default());
+        rule.visibility = vis;
+        if let Some(lbl) = label {
+            rule.label = Some(lbl);
+        }
+        self.tray_rules.insert(key.clone(), rule);
+
+        if vis == TrayVisibility::MenuBar {
+            if !self.pinned_tray_order.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+                self.pinned_tray_order.push(key);
+            }
+        } else {
+            self.pinned_tray_order.retain(|p| !p.eq_ignore_ascii_case(&key));
+        }
+    }
+
+    pub fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
+        self.plugins_enabled
+            && !self
+                .disabled_plugins
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(plugin_id))
     }
 }
 
@@ -376,5 +488,105 @@ mod tests {
         let custom: Config =
             serde_json::from_str(r#"{"dock":{"autoHide":true}}"#).expect("autoHide should parse");
         assert!(custom.dock.auto_hide);
+    }
+
+    #[test]
+    fn menubar_tray_rules_and_plugins_defaults_and_backward_compat() {
+        let empty: Config = serde_json::from_str("{}").expect("empty config should parse");
+        assert!(empty.menu_bar.tray_rules.is_empty());
+        assert!(empty.menu_bar.pinned_tray_order.is_empty());
+        assert!(empty.menu_bar.plugins_enabled);
+        assert!(empty.menu_bar.disabled_plugins.is_empty());
+
+        let legacy: Config = serde_json::from_str(
+            r#"{"menuBar":{"enabled":true,"height":28,"clockFormat":"HH:mm","transparent":false,"showWifi":true,"showAppTray":true,"showBattery":false}}"#,
+        )
+        .expect("legacy menuBar should parse");
+        assert!(legacy.menu_bar.tray_rules.is_empty());
+        assert!(legacy.menu_bar.pinned_tray_order.is_empty());
+        assert!(legacy.menu_bar.plugins_enabled);
+        assert!(legacy.menu_bar.disabled_plugins.is_empty());
+        assert_eq!(legacy.menu_bar.height, 28);
+        assert!(!legacy.menu_bar.transparent);
+        assert!(!legacy.menu_bar.show_battery);
+
+        let partial_rule: TrayAppRule =
+            serde_json::from_str(r#"{"visibility":"menuBar"}"#).expect("partial rule should parse");
+        assert_eq!(partial_rule.visibility, TrayVisibility::MenuBar);
+        assert_eq!(partial_rule.icon_style, TrayIconStyle::AutoMono);
+        assert_eq!(partial_rule.custom_icon, None);
+        assert!(partial_rule.custom_icon_template);
+        assert_eq!(partial_rule.label, None);
+
+        let legacy_app_tray_rule: TrayAppRule =
+            serde_json::from_str(r#"{"visibility":"appTray"}"#)
+                .expect("legacy appTray visibility should parse as Hidden");
+        assert_eq!(legacy_app_tray_rule.visibility, TrayVisibility::Hidden);
+    }
+
+    #[test]
+    fn menubar_tray_rules_roundtrip_and_helpers() {
+        let mut mb = MenuBarConfig::default();
+        assert_eq!(mb.tray_visibility("Slack.exe"), TrayVisibility::Hidden);
+        assert_eq!(mb.tray_icon_style("Slack.exe"), TrayIconStyle::AutoMono);
+        assert!(mb.is_plugin_enabled("weather"));
+
+        mb.set_tray_visibility("Slack.EXE", TrayVisibility::MenuBar, Some("Slack".into()));
+        assert_eq!(mb.tray_visibility("slack.exe"), TrayVisibility::MenuBar);
+        assert_eq!(mb.tray_visibility("SLACK.EXE"), TrayVisibility::MenuBar);
+        assert_eq!(mb.pinned_tray_order, vec!["slack.exe"]);
+        assert_eq!(
+            mb.tray_rule("Slack.exe").and_then(|r| r.label.as_deref()),
+            Some("Slack")
+        );
+
+        // Updating without label preserves existing label and does not duplicate pinned_tray_order.
+        mb.set_tray_visibility("slack.exe", TrayVisibility::MenuBar, None);
+        assert_eq!(mb.pinned_tray_order, vec!["slack.exe"]);
+        assert_eq!(
+            mb.tray_rule("slack.exe").and_then(|r| r.label.as_deref()),
+            Some("Slack")
+        );
+
+        if let Some(rule) = mb.tray_rules.get_mut("slack.exe") {
+            rule.icon_style = TrayIconStyle::Original;
+            rule.custom_icon = Some(r"D:\Icons\slack.png".into());
+            rule.custom_icon_template = false;
+        }
+        assert_eq!(mb.tray_icon_style("SLACK.EXE"), TrayIconStyle::Original);
+
+        // Mixed-case key fallback on pre-populated map.
+        mb.tray_rules.insert(
+            "Discord.Exe".into(),
+            TrayAppRule {
+                visibility: TrayVisibility::Hidden,
+                icon_style: TrayIconStyle::Original,
+                ..Default::default()
+            },
+        );
+        assert_eq!(mb.tray_visibility("discord.exe"), TrayVisibility::Hidden);
+        assert_eq!(mb.tray_icon_style("DISCORD.EXE"), TrayIconStyle::Original);
+
+        mb.disabled_plugins.push("Crypto".into());
+        assert!(!mb.is_plugin_enabled("crypto"));
+        assert!(mb.is_plugin_enabled("weather"));
+
+        let json = serde_json::to_string(&mb).expect("serialize menu bar");
+        let back: MenuBarConfig = serde_json::from_str(&json).expect("deserialize menu bar");
+        assert_eq!(back.tray_visibility("slack.exe"), TrayVisibility::MenuBar);
+        assert_eq!(back.tray_icon_style("slack.exe"), TrayIconStyle::Original);
+        let slack_rule = back.tray_rule("slack.exe").unwrap();
+        assert_eq!(slack_rule.custom_icon.as_deref(), Some(r"D:\Icons\slack.png"));
+        assert!(!slack_rule.custom_icon_template);
+        assert_eq!(back.pinned_tray_order, vec!["slack.exe"]);
+        assert!(!back.is_plugin_enabled("CRYPTO"));
+
+        // Moving out of MenuBar removes from pinned_tray_order.
+        mb.set_tray_visibility("SLACK.EXE", TrayVisibility::Hidden, None);
+        assert_eq!(mb.tray_visibility("slack.exe"), TrayVisibility::Hidden);
+        assert!(mb.pinned_tray_order.is_empty());
+
+        mb.plugins_enabled = false;
+        assert!(!mb.is_plugin_enabled("weather"));
     }
 }

@@ -1,7 +1,9 @@
-use crate::config::{self, Config, DockConfig};
+use crate::config::{self, Config, DockConfig, TrayIconStyle, TrayVisibility};
 use crate::frameclock;
 use crate::gfx::icons::{
-    clear_cache, downsample_pixmap_area, get_custom_icon, get_icon, windows_apps_aumid_for_path,
+    clear_cache, downsample_pixmap_area, get_custom_icon, get_exe_icon_opt, get_icon,
+    load_custom_menubar_icon, load_image_file_pixmap, render_menubar_tray_icon,
+    windows_apps_aumid_for_path,
 };
 use crate::gfx::layered::{dip, primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{
@@ -9,8 +11,12 @@ use crate::gfx::shapes::{
 };
 use crate::gfx::text::{draw_text, fit_ellipsis, line_metrics, measure, FontKind};
 use crate::menubar;
-use crate::msg::{WM_APP_CHECK_UPDATE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_RELOAD_CONFIG};
+use crate::msg::{
+    WM_APP_CHECK_UPDATE, WM_APP_FRAME, WM_APP_QUIT, WM_APP_REFRESH_SYSTRAY, WM_APP_RELOAD_CONFIG,
+};
+use crate::plugins::{self, DiscoveredPlugin, PluginMode};
 use crate::startup;
+use crate::systray::{self, RuntimeTrayEntry};
 use crate::taskbar;
 use crate::theme::{self, Palette};
 use crate::updater::{self, UpdateStatus};
@@ -55,6 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_STATUS: usize = 1;
+const TIMER_TRAY_REFRESH: usize = 52;
 
 const LAUNCHER_CLASS: PCWSTR = w!("CanopyLauncher");
 const SHELL_CORE_CLASS: PCWSTR = w!("CanopyCoreWindow");
@@ -111,6 +118,14 @@ pub fn notify_shell_reload() {
     if let Some(hwnd) = shell_core_hwnd() {
         unsafe {
             let _ = PostMessageW(hwnd, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn notify_shell_refresh_systray() {
+    if let Some(hwnd) = shell_core_hwnd() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_REFRESH_SYSTRAY, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -367,9 +382,9 @@ enum ToggleKey {
     MenuBarTransparent,
     Wifi,
     Battery,
-    AppTray,
     Volume,
     Bluetooth,
+    PluginsEnabled,
     Switcher,
     AutoCheckUpdates,
     AutoInstallUpdates,
@@ -384,9 +399,9 @@ impl ToggleKey {
         ToggleKey::MenuBarTransparent,
         ToggleKey::Wifi,
         ToggleKey::Battery,
-        ToggleKey::AppTray,
         ToggleKey::Volume,
         ToggleKey::Bluetooth,
+        ToggleKey::PluginsEnabled,
         ToggleKey::Switcher,
         ToggleKey::AutoCheckUpdates,
         ToggleKey::AutoInstallUpdates,
@@ -517,9 +532,20 @@ enum Action {
     SetClockFormat(usize),
     ToggleWifi,
     ToggleBattery,
-    ToggleAppTray,
     ToggleVolume,
     ToggleBluetooth,
+    RefreshTrayApps,
+    SetTrayVisibility(usize, TrayVisibility),
+    ToggleTrayIconStyle(usize),
+    SetTrayCustomIcon(usize),
+    ResetTrayCustomIcon(usize),
+    MoveTrayUp(usize),
+    MoveTrayDown(usize),
+    RemoveTrayRule(usize),
+    OpenPluginsFolder,
+    ReloadPlugins,
+    TogglePluginsEnabled,
+    TogglePluginEnabled(usize),
     SetSpotlightHotkey(usize),
     SetWinKey(bool),
     ToggleSwitcher,
@@ -665,6 +691,135 @@ impl LauncherColors {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayRowItem {
+    app_id: String,
+    display_name: String,
+    exe_path: Option<String>,
+    icon_cache_path: Option<String>,
+    visibility: TrayVisibility,
+    icon_style: TrayIconStyle,
+    custom_icon: Option<String>,
+    custom_icon_template: bool,
+    is_running: bool,
+}
+
+impl TrayRowItem {
+    fn is_mono(&self) -> bool {
+        if self.custom_icon.is_some() {
+            self.custom_icon_template
+        } else {
+            self.icon_style == TrayIconStyle::AutoMono
+        }
+    }
+
+    fn subtitle(&self) -> String {
+        let base = match self.visibility {
+            TrayVisibility::MenuBar => {
+                if self.is_mono() {
+                    "Menu Bar · Auto Mono"
+                } else {
+                    "Menu Bar · Original"
+                }
+            }
+            TrayVisibility::Hidden => "Not on Menu Bar",
+        };
+        if self.is_running {
+            base.to_string()
+        } else {
+            format!("{base} · Not running")
+        }
+    }
+}
+
+fn build_tray_rows(cfg: &Config, runtime_tray: &[RuntimeTrayEntry]) -> Vec<TrayRowItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::with_capacity(runtime_tray.len() + cfg.menu_bar.tray_rules.len());
+
+    for entry in runtime_tray {
+        let key = entry.app_id.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let rule = cfg.menu_bar.tray_rule(&entry.app_id);
+        let display_name = if !entry.display_name.trim().is_empty() {
+            entry.display_name.clone()
+        } else if let Some(lbl) = rule.and_then(|r| r.label.as_deref()).filter(|s| !s.trim().is_empty()) {
+            lbl.to_string()
+        } else {
+            entry.app_id.clone()
+        };
+        rows.push(TrayRowItem {
+            app_id: entry.app_id.clone(),
+            display_name,
+            exe_path: entry.exe_path.clone(),
+            icon_cache_path: entry.icon_cache_path.clone(),
+            visibility: rule.map(|r| r.visibility).unwrap_or(TrayVisibility::Hidden),
+            icon_style: rule.map(|r| r.icon_style).unwrap_or(TrayIconStyle::AutoMono),
+            custom_icon: rule
+                .and_then(|r| r.custom_icon.clone())
+                .filter(|s| !s.trim().is_empty()),
+            custom_icon_template: rule.map(|r| r.custom_icon_template).unwrap_or(true),
+            is_running: true,
+        });
+    }
+
+    for (rule_key, rule) in &cfg.menu_bar.tray_rules {
+        let low = rule_key.to_ascii_lowercase();
+        if !seen.insert(low) {
+            continue;
+        }
+        let display_name = rule
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(rule_key.as_str())
+            .to_string();
+        rows.push(TrayRowItem {
+            app_id: rule_key.clone(),
+            display_name,
+            exe_path: None,
+            icon_cache_path: None,
+            visibility: rule.visibility,
+            icon_style: rule.icon_style,
+            custom_icon: rule.custom_icon.clone().filter(|s| !s.trim().is_empty()),
+            custom_icon_template: rule.custom_icon_template,
+            is_running: false,
+        });
+    }
+
+    let vis_rank = |v: TrayVisibility| match v {
+        TrayVisibility::MenuBar => 0u8,
+        TrayVisibility::Hidden => 1u8,
+    };
+    let order_pos = |id: &str| {
+        cfg.menu_bar
+            .pinned_tray_order
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(id))
+            .unwrap_or(usize::MAX)
+    };
+    rows.sort_by(|a, b| {
+        let ra = vis_rank(a.visibility);
+        let rb = vis_rank(b.visibility);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        if a.visibility == TrayVisibility::MenuBar {
+            let oa = order_pos(&a.app_id);
+            let ob = order_pos(&b.app_id);
+            if oa != ob {
+                return oa.cmp(&ob);
+            }
+        }
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.app_id.to_ascii_lowercase().cmp(&b.app_id.to_ascii_lowercase()))
+    });
+    rows
+}
+
 struct LauncherState {
     win: LayeredWindow,
     scale: f32,
@@ -710,6 +865,9 @@ struct LauncherState {
     content_pm: Option<Pixmap>,
     logo_cache: Option<(u32, Pixmap)>,
     pin_icon_cache: HashMap<String, Pixmap>,
+    runtime_tray: Vec<RuntimeTrayEntry>,
+    tray_rows: Vec<TrayRowItem>,
+    discovered_plugins: Vec<DiscoveredPlugin>,
 
     toast_text: Option<(String, bool)>,
     toast_until: Option<Instant>,
@@ -812,6 +970,9 @@ fn run_with_options(open_updates_tab: bool) {
     let toggle_anim = init_toggle_anim(&cfg, run_on_startup);
     let auto_check_updates = cfg.updates.auto_check;
     let auto_install_updates = cfg.updates.auto_install;
+    let runtime_tray = systray::load_runtime_tray_snapshot();
+    let tray_rows = build_tray_rows(&cfg, &runtime_tray);
+    let discovered_plugins = plugins::discover_plugin_manifests();
     let mut state = LauncherState {
         win,
         scale,
@@ -850,6 +1011,9 @@ fn run_with_options(open_updates_tab: bool) {
         content_pm: None,
         logo_cache: None,
         pin_icon_cache: HashMap::new(),
+        runtime_tray,
+        tray_rows,
+        discovered_plugins,
         toast_text: None,
         toast_until: None,
         confirm_reset_until: None,
@@ -906,9 +1070,9 @@ fn toggle_state_from(cfg: &Config, run_on_startup: bool, key: ToggleKey) -> bool
         ToggleKey::MenuBarTransparent => cfg.menu_bar.transparent,
         ToggleKey::Wifi => cfg.menu_bar.show_wifi,
         ToggleKey::Battery => cfg.menu_bar.show_battery,
-        ToggleKey::AppTray => cfg.menu_bar.show_app_tray,
         ToggleKey::Volume => cfg.menu_bar.show_volume,
         ToggleKey::Bluetooth => cfg.menu_bar.show_bluetooth,
+        ToggleKey::PluginsEnabled => cfg.menu_bar.plugins_enabled,
         ToggleKey::Switcher => cfg.switcher.enabled,
         ToggleKey::AutoCheckUpdates => cfg.updates.auto_check,
         ToggleKey::AutoInstallUpdates => cfg.updates.auto_install,
@@ -1009,6 +1173,70 @@ impl LauncherState {
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
     }
 
+    fn rebuild_tray_rows(&mut self) {
+        self.tray_rows = build_tray_rows(&self.cfg, &self.runtime_tray);
+    }
+
+    fn clear_tray_icon_cache(&mut self) {
+        self.pin_icon_cache.retain(|k, _| !k.starts_with("tray|"));
+    }
+
+    fn refresh_menubar_data(&mut self) {
+        self.runtime_tray = systray::load_runtime_tray_snapshot();
+        self.discovered_plugins = plugins::discover_plugin_manifests();
+        self.rebuild_tray_rows();
+    }
+
+    fn schedule_tray_refresh_reload(&self) {
+        unsafe {
+            let _ = SetTimer(self.win.hwnd, TIMER_TRAY_REFRESH, 700, None);
+        }
+    }
+
+    fn ensure_tray_rule_key(
+        &mut self,
+        app_id: &str,
+        label: &str,
+        default_vis: TrayVisibility,
+    ) -> String {
+        let key = app_id.to_ascii_lowercase();
+        let existing_key = if self.cfg.menu_bar.tray_rules.contains_key(&key) {
+            None
+        } else {
+            self.cfg
+                .menu_bar
+                .tray_rules
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(app_id))
+                .cloned()
+        };
+        if let Some(old_key) = existing_key {
+            if let Some(rule) = self.cfg.menu_bar.tray_rules.remove(&old_key) {
+                self.cfg.menu_bar.tray_rules.insert(key.clone(), rule);
+            }
+        }
+        let rule = self.cfg.menu_bar.tray_rules.entry(key.clone()).or_insert_with(|| {
+            let mut r = config::TrayAppRule::default();
+            r.visibility = default_vis;
+            r.label = Some(label.to_string());
+            r
+        });
+        if rule.label.as_deref().is_none_or(|s| s.trim().is_empty()) && !label.trim().is_empty() {
+            rule.label = Some(label.to_string());
+        }
+        key
+    }
+
+    fn normalize_pinned_tray_order(&mut self) {
+        let ordered: Vec<String> = self
+            .tray_rows
+            .iter()
+            .filter(|r| r.visibility == TrayVisibility::MenuBar)
+            .map(|r| r.app_id.to_ascii_lowercase())
+            .collect();
+        self.cfg.menu_bar.pinned_tray_order = ordered;
+    }
+
     fn save_and_apply(&mut self, msg: &str) {
         match config::save(&self.cfg) {
             Ok(()) => {
@@ -1076,6 +1304,11 @@ impl LauncherState {
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                     self.confirm_reset_until = None;
+                    if tab == Tab::MenuBar {
+                        self.refresh_menubar_data();
+                        notify_shell_refresh_systray();
+                        self.schedule_tray_refresh_reload();
+                    }
                 }
             }
             Action::StartShell => match start_shell() {
@@ -1240,11 +1473,6 @@ impl LauncherState {
                 self.save_and_apply("Saved & applied");
                 self.request_anim();
             }
-            Action::ToggleAppTray => {
-                self.cfg.menu_bar.show_app_tray = !self.cfg.menu_bar.show_app_tray;
-                self.save_and_apply("Saved & applied");
-                self.request_anim();
-            }
             Action::ToggleVolume => {
                 self.cfg.menu_bar.show_volume = !self.cfg.menu_bar.show_volume;
                 self.save_and_apply("Saved & applied");
@@ -1254,6 +1482,192 @@ impl LauncherState {
                 self.cfg.menu_bar.show_bluetooth = !self.cfg.menu_bar.show_bluetooth;
                 self.save_and_apply("Saved & applied");
                 self.request_anim();
+            }
+            Action::RefreshTrayApps => {
+                notify_shell_refresh_systray();
+                self.runtime_tray = systray::load_runtime_tray_snapshot();
+                clear_cache();
+                self.clear_tray_icon_cache();
+                self.rebuild_tray_rows();
+                self.schedule_tray_refresh_reload();
+                self.set_toast("Tray apps refreshed", false);
+            }
+            Action::SetTrayVisibility(idx, vis) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    if row.visibility != vis {
+                        self.cfg.menu_bar.set_tray_visibility(
+                            &row.app_id,
+                            vis,
+                            Some(row.display_name),
+                        );
+                        self.clear_tray_icon_cache();
+                        self.rebuild_tray_rows();
+                        self.save_and_apply("Tray app updated");
+                    }
+                }
+            }
+            Action::ToggleTrayIconStyle(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    let key = self.ensure_tray_rule_key(
+                        &row.app_id,
+                        &row.display_name,
+                        row.visibility,
+                    );
+                    let mut next_mono = true;
+                    if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
+                        next_mono = if rule.custom_icon.is_some() {
+                            !rule.custom_icon_template
+                        } else {
+                            rule.icon_style != TrayIconStyle::AutoMono
+                        };
+                        rule.icon_style = if next_mono {
+                            TrayIconStyle::AutoMono
+                        } else {
+                            TrayIconStyle::Original
+                        };
+                        if rule.custom_icon.is_some() {
+                            rule.custom_icon_template = next_mono;
+                        }
+                    }
+                    self.clear_tray_icon_cache();
+                    self.rebuild_tray_rows();
+                    self.save_and_apply(if next_mono {
+                        "Auto Mono enabled"
+                    } else {
+                        "Original color enabled"
+                    });
+                }
+            }
+            Action::SetTrayCustomIcon(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    if let Some(img_path) = pick_icon_file(self.win.hwnd) {
+                        let key = self.ensure_tray_rule_key(
+                            &row.app_id,
+                            &row.display_name,
+                            row.visibility,
+                        );
+                        if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
+                            rule.custom_icon = Some(img_path);
+                        }
+                        clear_cache();
+                        self.clear_tray_icon_cache();
+                        self.rebuild_tray_rows();
+                        self.save_and_apply("Custom tray icon updated");
+                    }
+                }
+            }
+            Action::ResetTrayCustomIcon(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    let key = self.ensure_tray_rule_key(
+                        &row.app_id,
+                        &row.display_name,
+                        row.visibility,
+                    );
+                    if let Some(rule) = self.cfg.menu_bar.tray_rules.get_mut(&key) {
+                        rule.custom_icon = None;
+                    }
+                    clear_cache();
+                    self.clear_tray_icon_cache();
+                    self.rebuild_tray_rows();
+                    self.save_and_apply("Default tray icon restored");
+                }
+            }
+            Action::MoveTrayUp(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    if row.visibility == TrayVisibility::MenuBar {
+                        self.normalize_pinned_tray_order();
+                        if let Some(pos) = self
+                            .cfg
+                            .menu_bar
+                            .pinned_tray_order
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&row.app_id))
+                        {
+                            if pos > 0 {
+                                self.cfg.menu_bar.pinned_tray_order.swap(pos, pos - 1);
+                                self.rebuild_tray_rows();
+                                self.save_and_apply("Menu bar order updated");
+                            }
+                        }
+                    }
+                }
+            }
+            Action::MoveTrayDown(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    if row.visibility == TrayVisibility::MenuBar {
+                        self.normalize_pinned_tray_order();
+                        if let Some(pos) = self
+                            .cfg
+                            .menu_bar
+                            .pinned_tray_order
+                            .iter()
+                            .position(|p| p.eq_ignore_ascii_case(&row.app_id))
+                        {
+                            if pos + 1 < self.cfg.menu_bar.pinned_tray_order.len() {
+                                self.cfg.menu_bar.pinned_tray_order.swap(pos, pos + 1);
+                                self.rebuild_tray_rows();
+                                self.save_and_apply("Menu bar order updated");
+                            }
+                        }
+                    }
+                }
+            }
+            Action::RemoveTrayRule(idx) => {
+                if let Some(row) = self.tray_rows.get(idx).cloned() {
+                    self.cfg
+                        .menu_bar
+                        .tray_rules
+                        .retain(|k, _| !k.eq_ignore_ascii_case(&row.app_id));
+                    self.cfg
+                        .menu_bar
+                        .pinned_tray_order
+                        .retain(|p| !p.eq_ignore_ascii_case(&row.app_id));
+                    self.clear_tray_icon_cache();
+                    self.rebuild_tray_rows();
+                    self.save_and_apply("Saved rule removed");
+                }
+            }
+            Action::OpenPluginsFolder => {
+                let dir = plugins::plugins_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                crate::launcher::open(dir);
+            }
+            Action::ReloadPlugins => {
+                self.discovered_plugins = plugins::discover_plugin_manifests();
+                notify_shell_reload();
+                let n = self.discovered_plugins.len();
+                let msg = if n == 1 {
+                    "Reloaded 1 plugin".to_string()
+                } else {
+                    format!("Reloaded {n} plugins")
+                };
+                self.set_toast(msg, false);
+            }
+            Action::TogglePluginsEnabled => {
+                self.cfg.menu_bar.plugins_enabled = !self.cfg.menu_bar.plugins_enabled;
+                self.save_and_apply("Plugin setting updated");
+                self.request_anim();
+            }
+            Action::TogglePluginEnabled(idx) => {
+                if let Some(plugin) = self.discovered_plugins.get(idx) {
+                    let id = plugin.manifest.id.clone();
+                    let was_disabled = self
+                        .cfg
+                        .menu_bar
+                        .disabled_plugins
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&id));
+                    if was_disabled {
+                        self.cfg
+                            .menu_bar
+                            .disabled_plugins
+                            .retain(|p| !p.eq_ignore_ascii_case(&id));
+                        self.save_and_apply("Plugin enabled");
+                    } else {
+                        self.cfg.menu_bar.disabled_plugins.push(id);
+                        self.save_and_apply("Plugin disabled");
+                    }
+                }
             }
             Action::SetSpotlightHotkey(idx) => {
                 let choices = ["Alt+Space", "Win+Space", "Ctrl+Space"];
@@ -1317,6 +1731,7 @@ impl LauncherState {
                     self.target_scroll_y = 0.0;
                     clear_cache();
                     self.pin_icon_cache.clear();
+                    self.rebuild_tray_rows();
                     self.sliders.sync_targets_from_cfg(&self.cfg);
                     self.save_and_apply("Reset to defaults");
                     self.request_anim();
@@ -1407,6 +1822,8 @@ impl LauncherState {
         if self.dragging_slider.is_none() {
             if let Some(new_cfg) = config::poll_reload() {
                 self.cfg = new_cfg;
+                self.clear_tray_icon_cache();
+                self.rebuild_tray_rows();
                 self.sliders.sync_targets_from_cfg(&self.cfg);
                 self.request_anim();
                 dirty = true;
@@ -2953,10 +3370,9 @@ impl LauncherState {
         ctx.section_label(x, y, "Status Indicators");
         y += 22.0 * s;
         let ind_row_h = 48.0 * s;
-        let ind_items: [(&str, &str, bool, ToggleKey, Action); 5] = [
+        let ind_items: [(&str, &str, bool, ToggleKey, Action); 4] = [
             ("Wi-Fi Indicator", "Show Wi-Fi icon & network flyout", self.cfg.menu_bar.show_wifi, ToggleKey::Wifi, Action::ToggleWifi),
             ("Battery Percentage", "Show battery level & power details flyout", self.cfg.menu_bar.show_battery, ToggleKey::Battery, Action::ToggleBattery),
-            ("System Tray Flyout (^)", "Show Windows tray icons popup", self.cfg.menu_bar.show_app_tray, ToggleKey::AppTray, Action::ToggleAppTray),
             ("Volume Icon", "Show dedicated volume slider in menu bar", self.cfg.menu_bar.show_volume, ToggleKey::Volume, Action::ToggleVolume),
             ("Bluetooth Icon", "Show dedicated Bluetooth icon in menu bar", self.cfg.menu_bar.show_bluetooth, ToggleKey::Bluetooth, Action::ToggleBluetooth),
         ];
@@ -2969,8 +3385,687 @@ impl LauncherState {
             }
             ctx.draw_toggle_row(x, ry, w, ind_row_h, title, sub, val, key, act);
         }
-        y += ind_h;
+        y += ind_h + 18.0 * s;
+
+        y = self.draw_menubar_tray_apps_card(ctx, x, y, w);
+        y += 18.0 * s;
+
+        y = self.draw_menubar_plugins_card(ctx, x, y, w);
         y
+    }
+
+    fn draw_menubar_tray_apps_card(
+        &self,
+        ctx: &mut ContentCtx<'_>,
+        x: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        let s = ctx.s;
+        let hdr_y = y - ctx.scroll_y;
+        draw_text(
+            ctx.pm,
+            "System Tray Apps",
+            x + 4.0 * s,
+            hdr_y + 5.0 * s,
+            12.0 * s,
+            FontKind::Bold,
+            ctx.c.text_dim,
+        );
+
+        let ref_w = 82.0 * s;
+        let btn_h = 26.0 * s;
+        let ref_x = x + w - ref_w;
+        let st_ref = ctx.push_hit(
+            ref_x,
+            hdr_y,
+            ref_x + ref_w,
+            hdr_y + btn_h,
+            Action::RefreshTrayApps,
+        );
+        draw_icon_pill_button(
+            ctx.pm,
+            ref_x,
+            hdr_y,
+            ref_w,
+            btn_h,
+            7.0 * s,
+            "Refresh",
+            11.5 * s,
+            if st_ref.pressed {
+                ctx.c.pressed
+            } else if st_ref.hovered {
+                ctx.c.pill_hover
+            } else {
+                ctx.c.pill_bg
+            },
+            ctx.c.text,
+            s,
+            ActionIcon::Restart,
+        );
+
+        y += 34.0 * s;
+        let row_count = self.tray_rows.len();
+        let row_h = 54.0 * s;
+        let card_h = if row_count == 0 {
+            64.0 * s
+        } else {
+            (row_count as f32) * row_h
+        };
+        ctx.draw_card(x, y, w, card_h);
+
+        if row_count == 0 {
+            let ey = y - ctx.scroll_y;
+            draw_text_vcentered(
+                ctx.pm,
+                "Start Canopy shell to detect Windows system tray apps.",
+                x + 16.0 * s,
+                ey + card_h * 0.5,
+                12.0 * s,
+                FontKind::Regular,
+                ctx.c.text_dim,
+            );
+            return y + card_h;
+        }
+
+        let pinned_count = self
+            .tray_rows
+            .iter()
+            .filter(|r| r.visibility == TrayVisibility::MenuBar)
+            .count();
+        let icon_px = (22.0 * s).round().max(16.0) as u32;
+        let bsz = 22.0 * s;
+        let gap = 4.0 * s;
+        let mono_w = 44.0 * s;
+        let tw = 40.0 * s;
+        let th = 22.0 * s;
+
+        for (i, row) in self.tray_rows.iter().enumerate() {
+            let ry = y + (i as f32) * row_h;
+            if i > 0 {
+                ctx.draw_divider(x + 16.0 * s, ry, w - 32.0 * s);
+            }
+            let sy = ry - ctx.scroll_y;
+            let is_menubar = row.visibility == TrayVisibility::MenuBar;
+            let is_mono = row.is_mono();
+            let has_custom = row.custom_icon.is_some();
+
+            // Clickable icon preview (custom icon > cached tray PNG > exe icon > letter badge)
+            let ix = x + 14.0 * s;
+            let iy = sy + (row_h - icon_px as f32) * 0.5;
+            let st_icon = ctx.push_hit(
+                ix,
+                iy,
+                ix + icon_px as f32,
+                iy + icon_px as f32,
+                Action::SetTrayCustomIcon(i),
+            );
+            let cache_key = format!(
+                "tray|{}|{}|{}|{}|{}|{}|{}|{}",
+                row.app_id.to_ascii_lowercase(),
+                row.custom_icon.as_deref().unwrap_or(""),
+                row.icon_cache_path.as_deref().unwrap_or(""),
+                row.exe_path.as_deref().unwrap_or(""),
+                is_menubar as u8,
+                is_mono as u8,
+                icon_px,
+                ctx.c.is_dark as u8,
+            );
+            if !ctx.pin_icon_cache.contains_key(&cache_key) {
+                let preview = if let Some(ref cpath) = row.custom_icon {
+                    if is_menubar {
+                        load_custom_menubar_icon(cpath, icon_px, ctx.c.text, None, row.custom_icon_template)
+                    } else {
+                        load_image_file_pixmap(cpath, icon_px)
+                    }
+                } else {
+                    let raw = row
+                        .icon_cache_path
+                        .as_deref()
+                        .and_then(|p| load_image_file_pixmap(p, icon_px.max(32)))
+                        .or_else(|| row.exe_path.as_deref().and_then(get_exe_icon_opt));
+                    raw.and_then(|src| {
+                        if is_menubar && is_mono {
+                            Some(render_menubar_tray_icon(
+                                &src,
+                                icon_px,
+                                ctx.c.text,
+                                None,
+                                TrayIconStyle::AutoMono,
+                            ))
+                        } else if src.width() == icon_px && src.height() == icon_px {
+                            Some(src)
+                        } else {
+                            downsample_pixmap_area(&src, icon_px, icon_px)
+                        }
+                    })
+                };
+                if let Some(pm_icon) = preview {
+                    ctx.pin_icon_cache.insert(cache_key.clone(), pm_icon);
+                }
+            }
+            if let Some(pm_icon) = ctx.pin_icon_cache.get(&cache_key) {
+                ctx.pm.draw_pixmap(
+                    ix.round() as i32,
+                    iy.round() as i32,
+                    pm_icon.as_ref(),
+                    &PixmapPaint {
+                        blend_mode: BlendMode::SourceOver,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            } else {
+                if let Some(badge) = rounded_rect(ix, iy, icon_px as f32, icon_px as f32, 5.0 * s) {
+                    fill_path(ctx.pm, &badge, ctx.c.pill_bg);
+                }
+                let letter = row
+                    .display_name
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_ascii_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let (lw, _) = measure(&letter, 11.0 * s, FontKind::Bold);
+                draw_text_vcentered(
+                    ctx.pm,
+                    &letter,
+                    ix + (icon_px as f32 - lw) * 0.5,
+                    iy + icon_px as f32 * 0.5,
+                    11.0 * s,
+                    FontKind::Bold,
+                    ctx.c.text_dim,
+                );
+            }
+            if let Some(ir) = rounded_rect(
+                ix + 0.5 * s,
+                iy + 0.5 * s,
+                icon_px as f32 - 1.0 * s,
+                icon_px as f32 - 1.0 * s,
+                5.0 * s,
+            ) {
+                let outline = if st_icon.hovered || st_icon.pressed {
+                    ctx.c.accent
+                } else {
+                    ctx.c.img_outline
+                };
+                stroke_path(ctx.pm, &ir, outline, 0.9 * s);
+            }
+
+            // Lay out right-side controls right-to-left (pin toggle stays aligned on the far right)
+            let mut cursor_r = x + w - 14.0 * s;
+            let by = sy + (row_h - bsz) * 0.5;
+
+            let tx = cursor_r - tw;
+            let ty = sy + (row_h - th) * 0.5;
+            let next_vis = if is_menubar {
+                TrayVisibility::Hidden
+            } else {
+                TrayVisibility::MenuBar
+            };
+            ctx.push_hit(tx, ty, tx + tw, ty + th, Action::SetTrayVisibility(i, next_vis));
+            ctx.draw_toggle_switch(tx, ty, tw, th, if is_menubar { 1.0 } else { 0.0 }, 1.0);
+            cursor_r = tx - 10.0 * s;
+
+            if !row.is_running {
+                let bx = cursor_r - bsz;
+                let st_x = ctx.push_hit(bx, by, bx + bsz, by + bsz, Action::RemoveTrayRule(i));
+                draw_icon_only_button(
+                    ctx.pm,
+                    bx,
+                    by,
+                    bsz,
+                    6.0 * s,
+                    if st_x.pressed {
+                        Color::from_rgba8(225, 52, 42, 255)
+                    } else if st_x.hovered {
+                        ctx.c.red
+                    } else {
+                        ctx.c.red_soft
+                    },
+                    if st_x.hovered || st_x.pressed {
+                        Color::WHITE
+                    } else {
+                        ctx.c.red
+                    },
+                    s,
+                    ActionIcon::Close,
+                );
+                cursor_r = bx - gap;
+            }
+
+            if is_menubar {
+                let can_down = i + 1 < pinned_count;
+                let dn_x = cursor_r - bsz;
+                if can_down {
+                    let st_dn =
+                        ctx.push_hit(dn_x, by, dn_x + bsz, by + bsz, Action::MoveTrayDown(i));
+                    draw_icon_only_button(
+                        ctx.pm,
+                        dn_x,
+                        by,
+                        bsz,
+                        6.0 * s,
+                        if st_dn.pressed {
+                            ctx.c.pressed
+                        } else if st_dn.hovered {
+                            ctx.c.pill_hover
+                        } else {
+                            ctx.c.pill_bg
+                        },
+                        ctx.c.text,
+                        s,
+                        ActionIcon::Down,
+                    );
+                } else {
+                    draw_icon_only_button(
+                        ctx.pm,
+                        dn_x,
+                        by,
+                        bsz,
+                        6.0 * s,
+                        ctx.c.pill_bg,
+                        Color::from_rgba(
+                            ctx.c.text_dim.red(),
+                            ctx.c.text_dim.green(),
+                            ctx.c.text_dim.blue(),
+                            0.35,
+                        )
+                        .unwrap_or(ctx.c.text_dim),
+                        s,
+                        ActionIcon::Down,
+                    );
+                }
+                cursor_r = dn_x - gap;
+
+                let can_up = i > 0;
+                let up_x = cursor_r - bsz;
+                if can_up {
+                    let st_up =
+                        ctx.push_hit(up_x, by, up_x + bsz, by + bsz, Action::MoveTrayUp(i));
+                    draw_icon_only_button(
+                        ctx.pm,
+                        up_x,
+                        by,
+                        bsz,
+                        6.0 * s,
+                        if st_up.pressed {
+                            ctx.c.pressed
+                        } else if st_up.hovered {
+                            ctx.c.pill_hover
+                        } else {
+                            ctx.c.pill_bg
+                        },
+                        ctx.c.text,
+                        s,
+                        ActionIcon::Up,
+                    );
+                } else {
+                    draw_icon_only_button(
+                        ctx.pm,
+                        up_x,
+                        by,
+                        bsz,
+                        6.0 * s,
+                        ctx.c.pill_bg,
+                        Color::from_rgba(
+                            ctx.c.text_dim.red(),
+                            ctx.c.text_dim.green(),
+                            ctx.c.text_dim.blue(),
+                            0.35,
+                        )
+                        .unwrap_or(ctx.c.text_dim),
+                        s,
+                        ActionIcon::Up,
+                    );
+                }
+                cursor_r = up_x - gap;
+            }
+
+            if has_custom {
+                let rst_x = cursor_r - bsz;
+                let st_rst = ctx.push_hit(
+                    rst_x,
+                    by,
+                    rst_x + bsz,
+                    by + bsz,
+                    Action::ResetTrayCustomIcon(i),
+                );
+                draw_icon_only_button(
+                    ctx.pm,
+                    rst_x,
+                    by,
+                    bsz,
+                    6.0 * s,
+                    if st_rst.pressed {
+                        ctx.c.pressed
+                    } else if st_rst.hovered {
+                        ctx.c.pill_hover
+                    } else {
+                        ctx.c.pill_bg
+                    },
+                    ctx.c.text,
+                    s,
+                    ActionIcon::Restart,
+                );
+                cursor_r = rst_x - gap;
+            }
+
+            let img_x = cursor_r - bsz;
+            let st_img =
+                ctx.push_hit(img_x, by, img_x + bsz, by + bsz, Action::SetTrayCustomIcon(i));
+            draw_icon_only_button(
+                ctx.pm,
+                img_x,
+                by,
+                bsz,
+                6.0 * s,
+                if st_img.pressed {
+                    ctx.c.pressed
+                } else if st_img.hovered {
+                    ctx.c.pill_hover
+                } else if has_custom {
+                    ctx.c.accent
+                } else {
+                    ctx.c.pill_bg
+                },
+                if has_custom && !st_img.hovered && !st_img.pressed {
+                    Color::WHITE
+                } else {
+                    ctx.c.text
+                },
+                s,
+                ActionIcon::Image,
+            );
+            cursor_r = img_x - 5.0 * s;
+
+            if is_menubar {
+                let mx = cursor_r - mono_w;
+                let st_m = ctx.push_hit(
+                    mx,
+                    by,
+                    mx + mono_w,
+                    by + bsz,
+                    Action::ToggleTrayIconStyle(i),
+                );
+                draw_pill_button(
+                    ctx.pm,
+                    mx,
+                    by,
+                    mono_w,
+                    bsz,
+                    6.0 * s,
+                    if is_mono { "Mono" } else { "Color" },
+                    10.5 * s,
+                    if st_m.pressed {
+                        ctx.c.pressed
+                    } else if st_m.hovered {
+                        ctx.c.pill_hover
+                    } else if is_mono {
+                        ctx.c.accent_soft
+                    } else {
+                        ctx.c.pill_bg
+                    },
+                    if is_mono && !st_m.pressed {
+                        ctx.c.accent
+                    } else {
+                        ctx.c.text
+                    },
+                );
+                cursor_r = mx - 6.0 * s;
+            }
+
+            // Title & subtitle fitted strictly before leftmost control
+            let text_x = ix + icon_px as f32 + 10.0 * s;
+            let text_max_w = (cursor_r - text_x - 10.0 * s).max(40.0 * s);
+            let title_col = if row.is_running {
+                ctx.c.text
+            } else {
+                ctx.c.text_dim
+            };
+            let fitted_name = fit_ellipsis(&row.display_name, 12.5 * s, FontKind::Medium, text_max_w);
+            let sub = row.subtitle();
+            let fitted_sub = fit_ellipsis(&sub, 10.8 * s, FontKind::Regular, text_max_w);
+            draw_text(
+                ctx.pm,
+                &fitted_name,
+                text_x,
+                sy + 11.0 * s,
+                12.5 * s,
+                FontKind::Medium,
+                title_col,
+            );
+            draw_text(
+                ctx.pm,
+                &fitted_sub,
+                text_x,
+                sy + 29.5 * s,
+                10.8 * s,
+                FontKind::Regular,
+                ctx.c.text_dim,
+            );
+        }
+
+        y + card_h
+    }
+
+    fn draw_menubar_plugins_card(
+        &self,
+        ctx: &mut ContentCtx<'_>,
+        x: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        let s = ctx.s;
+        let hdr_y = y - ctx.scroll_y;
+        draw_text(
+            ctx.pm,
+            "Status Plugins",
+            x + 4.0 * s,
+            hdr_y + 5.0 * s,
+            12.0 * s,
+            FontKind::Bold,
+            ctx.c.text_dim,
+        );
+
+        let reload_w = 68.0 * s;
+        let open_w = 92.0 * s;
+        let btn_h = 26.0 * s;
+        let reload_x = x + w - reload_w;
+        let open_x = reload_x - 8.0 * s - open_w;
+
+        let st_open = ctx.push_hit(
+            open_x,
+            hdr_y,
+            open_x + open_w,
+            hdr_y + btn_h,
+            Action::OpenPluginsFolder,
+        );
+        draw_pill_button(
+            ctx.pm,
+            open_x,
+            hdr_y,
+            open_w,
+            btn_h,
+            7.0 * s,
+            "Open Folder",
+            11.5 * s,
+            if st_open.pressed {
+                ctx.c.pressed
+            } else if st_open.hovered {
+                ctx.c.pill_hover
+            } else {
+                ctx.c.pill_bg
+            },
+            ctx.c.text,
+        );
+
+        let st_rel = ctx.push_hit(
+            reload_x,
+            hdr_y,
+            reload_x + reload_w,
+            hdr_y + btn_h,
+            Action::ReloadPlugins,
+        );
+        draw_pill_button(
+            ctx.pm,
+            reload_x,
+            hdr_y,
+            reload_w,
+            btn_h,
+            7.0 * s,
+            "Reload",
+            11.5 * s,
+            if st_rel.pressed {
+                ctx.c.pressed
+            } else if st_rel.hovered {
+                ctx.c.pill_hover
+            } else {
+                ctx.c.pill_bg
+            },
+            ctx.c.text,
+        );
+
+        y += 34.0 * s;
+        let master_h = 52.0 * s;
+        let p_row_h = 52.0 * s;
+        let empty_h = 58.0 * s;
+        let body_h = if self.discovered_plugins.is_empty() {
+            empty_h
+        } else {
+            (self.discovered_plugins.len() as f32) * p_row_h
+        };
+        let card_h = master_h + body_h;
+        ctx.draw_card(x, y, w, card_h);
+
+        ctx.draw_toggle_row(
+            x,
+            y,
+            w,
+            master_h,
+            "Enable Status Plugins",
+            "Run declarative menu bar status plugins from the plugins folder",
+            self.cfg.menu_bar.plugins_enabled,
+            ToggleKey::PluginsEnabled,
+            Action::TogglePluginsEnabled,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + master_h, w - 32.0 * s);
+
+        let list_y = y + master_h;
+        if self.discovered_plugins.is_empty() {
+            let ey = list_y - ctx.scroll_y;
+            let l1 = fit_ellipsis(
+                "No plugins installed.",
+                12.0 * s,
+                FontKind::Medium,
+                w - 32.0 * s,
+            );
+            let l2 = fit_ellipsis(
+                r"Place a folder with plugin.json in %APPDATA%\Canopy\plugins\.",
+                11.0 * s,
+                FontKind::Regular,
+                w - 32.0 * s,
+            );
+            draw_text(
+                ctx.pm,
+                &l1,
+                x + 16.0 * s,
+                ey + 13.0 * s,
+                12.0 * s,
+                FontKind::Medium,
+                ctx.c.text_dim,
+            );
+            draw_text(
+                ctx.pm,
+                &l2,
+                x + 16.0 * s,
+                ey + 31.0 * s,
+                11.0 * s,
+                FontKind::Regular,
+                ctx.c.text_dim,
+            );
+        } else {
+            for (i, plugin) in self.discovered_plugins.iter().enumerate() {
+                let ry = list_y + (i as f32) * p_row_h;
+                if i > 0 {
+                    ctx.draw_divider(x + 16.0 * s, ry, w - 32.0 * s);
+                }
+                let sy = ry - ctx.scroll_y;
+                let individual_on = !self
+                    .cfg
+                    .menu_bar
+                    .disabled_plugins
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&plugin.manifest.id));
+                let st = ctx.push_hit(x, sy, x + w, sy + p_row_h, Action::TogglePluginEnabled(i));
+                if st.hovered || st.pressed {
+                    if let Some(hl) = rounded_rect(
+                        x + 4.0 * s,
+                        sy + 4.0 * s,
+                        w - 8.0 * s,
+                        p_row_h - 8.0 * s,
+                        8.0 * s,
+                    ) {
+                        fill_path(
+                            ctx.pm,
+                            &hl,
+                            if st.pressed { ctx.c.pressed } else { ctx.c.hover },
+                        );
+                    }
+                }
+
+                let text_max_w = (w - 86.0 * s).max(60.0 * s);
+                let title = fit_ellipsis(
+                    &plugin.manifest.name,
+                    12.8 * s,
+                    FontKind::Medium,
+                    text_max_w,
+                );
+                let sub_raw = if !plugin.manifest.description.trim().is_empty() {
+                    plugin.manifest.description.trim().to_string()
+                } else {
+                    let mode_str = match plugin.manifest.mode {
+                        PluginMode::Poll => "poll",
+                        PluginMode::File => "file",
+                    };
+                    format!("{mode_str} · every {}s", plugin.manifest.interval_seconds)
+                };
+                let sub = fit_ellipsis(&sub_raw, 11.0 * s, FontKind::Regular, text_max_w);
+                let name_col = if self.cfg.menu_bar.plugins_enabled {
+                    ctx.c.text
+                } else {
+                    ctx.c.text_dim
+                };
+                draw_text(
+                    ctx.pm,
+                    &title,
+                    x + 16.0 * s,
+                    sy + p_row_h * 0.5 - 15.0 * s,
+                    12.8 * s,
+                    FontKind::Medium,
+                    name_col,
+                );
+                draw_text(
+                    ctx.pm,
+                    &sub,
+                    x + 16.0 * s,
+                    sy + p_row_h * 0.5 + 3.0 * s,
+                    11.0 * s,
+                    FontKind::Regular,
+                    ctx.c.text_dim,
+                );
+
+                let tw = 40.0 * s;
+                let th = 22.0 * s;
+                let tx = x + w - 16.0 * s - tw;
+                let ty = sy + (p_row_h - th) * 0.5;
+                let t = if individual_on { 1.0 } else { 0.0 };
+                let alpha_scale = if self.cfg.menu_bar.plugins_enabled { 1.0 } else { 0.5 };
+                ctx.draw_toggle_switch(tx, ty, tw, th, t, alpha_scale);
+            }
+        }
+
+        y + card_h
     }
 
     fn draw_tab_shortcuts(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
@@ -3856,7 +4951,21 @@ impl<'a> ContentCtx<'a> {
             .copied()
             .unwrap_or(if on { 1.0 } else { 0.0 })
             .clamp(0.0, 1.0);
-        let track_col = lerp_color(self.c.toggle_off, self.c.accent, t);
+        self.draw_toggle_switch(tx, ty, tw, th, t, 1.0);
+    }
+
+    fn draw_toggle_switch(&mut self, tx: f32, ty: f32, tw: f32, th: f32, t: f32, alpha_scale: f32) {
+        let s = self.s;
+        let t = t.clamp(0.0, 1.0);
+        let a = alpha_scale.clamp(0.0, 1.0);
+        let raw_track = lerp_color(self.c.toggle_off, self.c.accent, t);
+        let track_col = Color::from_rgba(
+            raw_track.red(),
+            raw_track.green(),
+            raw_track.blue(),
+            raw_track.alpha() * a,
+        )
+        .unwrap_or(raw_track);
         if let Some(tr) = rounded_rect(tx, ty, tw, th, th * 0.5) {
             fill_path(self.pm, &tr, track_col);
             if t < 0.99 {
@@ -3864,7 +4973,7 @@ impl<'a> ContentCtx<'a> {
                     self.c.card_border.red(),
                     self.c.card_border.green(),
                     self.c.card_border.blue(),
-                    self.c.card_border.alpha() * (1.0 - t),
+                    self.c.card_border.alpha() * (1.0 - t) * a,
                 )
                 .unwrap_or(self.c.card_border);
                 stroke_path(self.pm, &tr, border_col, 0.8 * s);
@@ -3876,10 +4985,14 @@ impl<'a> ContentCtx<'a> {
         let knob_cx = off_cx + (on_cx - off_cx) * t;
         let knob_cy = ty + th * 0.5;
         if let Some(sh) = circle(knob_cx, knob_cy + 0.8 * s, knob_r) {
-            fill_path(self.pm, &sh, Color::from_rgba8(0, 0, 0, 42));
+            fill_path(self.pm, &sh, Color::from_rgba8(0, 0, 0, (42.0 * a) as u8));
         }
         if let Some(kb) = circle(knob_cx, knob_cy, knob_r) {
-            fill_path(self.pm, &kb, Color::WHITE);
+            fill_path(
+                self.pm,
+                &kb,
+                Color::from_rgba(1.0, 1.0, 1.0, a).unwrap_or(Color::WHITE),
+            );
         }
     }
 
@@ -4566,6 +5679,18 @@ unsafe extern "system" fn launcher_wndproc(
                         });
                     }
                 }
+            } else if wparam.0 == TIMER_TRAY_REFRESH {
+                let _ = KillTimer(hwnd, TIMER_TRAY_REFRESH);
+                LAUNCHER.with(|l| {
+                    if let Ok(mut guard) = l.try_borrow_mut() {
+                        if let Some(s) = guard.as_mut() {
+                            s.runtime_tray = systray::load_runtime_tray_snapshot();
+                            s.clear_tray_icon_cache();
+                            s.rebuild_tray_rows();
+                            s.render();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -4962,6 +6087,7 @@ unsafe extern "system" fn launcher_wndproc(
         WM_DESTROY => {
             frameclock::stop();
             let _ = KillTimer(hwnd, TIMER_STATUS);
+            let _ = KillTimer(hwnd, TIMER_TRAY_REFRESH);
             crate::about::destroy();
             PostQuitMessage(0);
             LRESULT(0)
@@ -5162,5 +6288,58 @@ mod tests {
         }
         assert!(snapped);
         assert!(!exp_smooth(&mut v, 1.0, 24.0, 1.0 / 60.0, 0.001));
+    }
+
+    #[test]
+    fn build_tray_rows_merges_offline_and_sorts_cleanly() {
+        let mut cfg = Config::default();
+        cfg.menu_bar.set_tray_visibility("guid:b", TrayVisibility::MenuBar, Some("Bravo".into()));
+        cfg.menu_bar.set_tray_visibility("guid:a", TrayVisibility::MenuBar, Some("Alpha".into()));
+        cfg.menu_bar.set_tray_visibility("guid:offline", TrayVisibility::Hidden, Some("OldApp".into()));
+        cfg.menu_bar.pinned_tray_order = vec!["guid:b".into(), "guid:a".into()];
+
+        let live = vec![
+            RuntimeTrayEntry {
+                app_id: "guid:a".into(),
+                display_name: "Alpha".into(),
+                tooltip: "Alpha".into(),
+                exe_path: None,
+                icon_cache_path: None,
+            },
+            RuntimeTrayEntry {
+                app_id: "guid:b".into(),
+                display_name: "Bravo".into(),
+                tooltip: "Bravo".into(),
+                exe_path: None,
+                icon_cache_path: None,
+            },
+            RuntimeTrayEntry {
+                app_id: "exe:zeta.exe:1".into(),
+                display_name: "Zeta".into(),
+                tooltip: "Zeta".into(),
+                exe_path: None,
+                icon_cache_path: None,
+            },
+            RuntimeTrayEntry {
+                app_id: "exe:beta.exe:2".into(),
+                display_name: "Beta".into(),
+                tooltip: "Beta".into(),
+                exe_path: None,
+                icon_cache_path: None,
+            },
+        ];
+
+        let rows = build_tray_rows(&cfg, &live);
+        let ids: Vec<&str> = rows.iter().map(|r| r.app_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["guid:b", "guid:a", "exe:beta.exe:2", "guid:offline", "exe:zeta.exe:1"]
+        );
+        assert!(rows[0].is_running);
+        assert_eq!(rows[0].subtitle(), "Menu Bar · Auto Mono");
+        assert!(rows[2].is_running);
+        assert_eq!(rows[2].subtitle(), "Not on Menu Bar");
+        assert!(!rows[3].is_running);
+        assert_eq!(rows[3].subtitle(), "Not on Menu Bar · Not running");
     }
 }

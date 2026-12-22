@@ -6,7 +6,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v0.3.2-0a84ff?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.4.0-0a84ff?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-11%20x64-0078d4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/ChrisZo11/Canopy/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-Win32%20%2B%20tiny--skia-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/binary-~1.3%20MB-5e5ce6?style=flat-square)](https://github.com/ChrisZo11/Canopy/releases/latest)
