@@ -3,3 +3,5 @@ dist/
 **/*.rs.bk
 *.log
 spec.md
+.agents/
+AGENTS.md

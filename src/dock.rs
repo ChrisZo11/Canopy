@@ -16,28 +16,35 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ESCAPE,
+    VK_ESCAPE, VK_SHIFT,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+const TIMER_AUTOHIDE_POLL: usize = 51;
+const AUTOHIDE_POLL_MS: u32 = 60;
+const AUTOHIDE_HIDE_DELAY_MS: u64 = 320;
+
 use windows::Win32::UI::Shell::{
-    IShellLinkW, ShellLink, ABE_BOTTOM, ABN_FULLSCREENAPP, ABN_POSCHANGED,
-    SLGP_RAWPATH,
+    DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, IShellLinkW, ShellLink,
+    ABE_BOTTOM, ABN_FULLSCREENAPP, ABN_POSCHANGED, HDROP, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow, IsIconic,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx,
-    HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DefWindowProcW, DestroyMenu,
+    GetCursorPos, GetForegroundWindow, IsIconic, KillTimer, PostMessageW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx, HWND_BOTTOM,
+    HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP,
+    WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
 #[derive(Clone)]
@@ -124,6 +131,13 @@ struct DockState {
     suppress_next_rbuttonup: bool,
     lnk_cache: HashMap<String, String>,
     fullscreen_lowered: bool,
+    appbar_registered: bool,
+    auto_hide_progress: f32, // 0.0 = visible, 1.0 = hidden
+    auto_hide_target: f32,
+    auto_hide_window_hidden: bool,
+    auto_hide_leave_since_ms: Option<u64>,
+    context_menu_open: bool,
+    mb_pressed_item_id: Option<String>,
 }
 
 thread_local! {
@@ -220,6 +234,13 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         suppress_next_rbuttonup: false,
         lnk_cache: HashMap::new(),
         fullscreen_lowered: false,
+        appbar_registered: false,
+        auto_hide_progress: if cfg.dock.auto_hide { 1.0 } else { 0.0 },
+        auto_hide_target: if cfg.dock.auto_hide { 1.0 } else { 0.0 },
+        auto_hide_window_hidden: cfg.dock.auto_hide,
+        auto_hide_leave_since_ms: None,
+        context_menu_open: false,
+        mb_pressed_item_id: None,
     };
 
     let _ = state.relayout(None);
@@ -228,19 +249,44 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         *d.borrow_mut() = Some(state);
     });
 
-    taskbar::register_appbar(hwnd, WM_APP_APPBAR);
-    update_appbar_pos();
-
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        DragAcceptFiles(hwnd, true);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
+    }
+
+    if cfg.dock.auto_hide {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_AUTOHIDE_POLL, AUTOHIDE_POLL_MS, None);
+        }
+    } else {
+        taskbar::register_appbar(hwnd, WM_APP_APPBAR);
+        DOCK.with(|d| {
+            if let Some(s) = d.borrow_mut().as_mut() {
+                s.appbar_registered = true;
+            }
+        });
+        update_appbar_pos();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
     }
     Ok(())
 }
 
 pub fn destroy() {
-    let hwnd = DOCK.with(|d| d.borrow().as_ref().map(|s| s.win.hwnd));
-    if let Some(h) = hwnd {
-        taskbar::unregister_appbar(h);
+    let info = DOCK.with(|d| {
+        d.borrow()
+            .as_ref()
+            .map(|s| (s.win.hwnd, s.appbar_registered))
+    });
+    if let Some((h, was_reg)) = info {
+        unsafe {
+            let _ = KillTimer(h, TIMER_AUTOHIDE_POLL);
+        }
+        if was_reg {
+            taskbar::unregister_appbar(h);
+        }
     }
     DOCK.with(|d| {
         *d.borrow_mut() = None;
@@ -248,10 +294,21 @@ pub fn destroy() {
 }
 
 pub fn reregister_appbar() {
-    let hwnd = DOCK.with(|d| d.borrow().as_ref().map(|s| s.win.hwnd));
-    if let Some(h) = hwnd {
-        taskbar::register_appbar(h, WM_APP_APPBAR);
-        update_appbar_pos();
+    let info = DOCK.with(|d| {
+        d.borrow()
+            .as_ref()
+            .map(|s| (s.win.hwnd, s.cfg.dock.auto_hide))
+    });
+    if let Some((h, auto_hide)) = info {
+        if !auto_hide {
+            taskbar::register_appbar(h, WM_APP_APPBAR);
+            DOCK.with(|d| {
+                if let Some(s) = d.borrow_mut().as_mut() {
+                    s.appbar_registered = true;
+                }
+            });
+            update_appbar_pos();
+        }
     }
 }
 
@@ -259,6 +316,9 @@ pub fn update_appbar_pos() {
     let params = DOCK.with(|d| {
         let guard = d.borrow();
         let s = guard.as_ref()?;
+        if s.cfg.dock.auto_hide || !s.appbar_registered {
+            return None;
+        }
         let (icon, _, _, pad_top, pad_bottom, _, margin) = s.base_metrics();
         let bar_h = (icon + pad_top + pad_bottom + margin).round() as i32;
         let rc = RECT {
@@ -336,29 +396,71 @@ pub fn on_theme_changed() {
 pub fn apply_config(cfg: &Config) {
     let mut outcome = CancelOutcome::default();
     let mut animate = false;
+    let mut appbar_op: Option<(HWND, bool, bool)> = None; // (hwnd, want_auto_hide, was_registered)
     icons::clear_cache();
 
     DOCK.with(|d| {
         if let Ok(mut guard) = d.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 outcome = s.cancel_drag_state();
+                let was_auto = s.cfg.dock.auto_hide;
+                let want_auto = cfg.dock.auto_hide;
                 s.cfg = cfg.clone();
                 s.palette = theme::current_palette(&cfg.theme);
+                if want_auto && !was_auto {
+                    s.auto_hide_target = if s.mouse_inside { 0.0 } else { 1.0 };
+                    s.auto_hide_leave_since_ms = None;
+                } else if !want_auto && was_auto {
+                    s.auto_hide_target = 0.0;
+                    s.auto_hide_progress = 0.0;
+                    s.auto_hide_window_hidden = false;
+                    s.auto_hide_leave_since_ms = None;
+                }
+                appbar_op = Some((s.win.hwnd, want_auto, s.appbar_registered));
                 animate = s.relayout(None);
             }
         }
     });
 
     finish_cancel_interaction(outcome, true, false);
+    if let Some((hwnd, want_auto, was_reg)) = appbar_op {
+        if want_auto {
+            if was_reg {
+                taskbar::unregister_appbar(hwnd);
+                DOCK.with(|d| {
+                    if let Some(s) = d.borrow_mut().as_mut() {
+                        s.appbar_registered = false;
+                    }
+                });
+            }
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_AUTOHIDE_POLL, AUTOHIDE_POLL_MS, None);
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_AUTOHIDE_POLL);
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+            }
+            if !was_reg {
+                taskbar::register_appbar(hwnd, WM_APP_APPBAR);
+                DOCK.with(|d| {
+                    if let Some(s) = d.borrow_mut().as_mut() {
+                        s.appbar_registered = true;
+                    }
+                });
+            }
+            update_appbar_pos();
+        }
+    }
     if animate {
         frameclock::set_animating(true);
     }
-    update_appbar_pos();
 }
 
 pub fn on_frame() -> bool {
     let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
     let mut outcome = CancelOutcome::default();
+    let mut hide_hwnd: Option<HWND> = None;
 
     let keep = DOCK.with(|d| {
         let Ok(mut guard) = d.try_borrow_mut() else {
@@ -381,9 +483,22 @@ pub fn on_frame() -> bool {
                 s.render_ghost();
             }
         }
+        if s.cfg.dock.auto_hide
+            && s.auto_hide_progress >= 0.999
+            && s.auto_hide_target >= 0.999
+            && !s.auto_hide_window_hidden
+        {
+            s.auto_hide_window_hidden = true;
+            hide_hwnd = Some(s.win.hwnd);
+        }
         still_animating || drag_active
     });
 
+    if let Some(hwnd) = hide_hwnd {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
     finish_cancel_interaction(outcome, true, false);
     keep
 }
@@ -719,8 +834,11 @@ impl DockState {
         let (icon, _, _, _, _, _, _) = self.base_metrics();
         let range = icon * 3.0;
         let mag = self.cfg.dock.magnify.max(1.0);
-        let allow_mag =
-            self.drag.is_none() && self.mouse_inside && self.cursor_in_bounds() && mag > 1.01;
+        let allow_mag = self.drag.is_none()
+            && self.mouse_inside
+            && self.cursor_in_bounds()
+            && mag > 1.01
+            && self.auto_hide_progress <= 0.05;
         for item in &mut self.items {
             if !allow_mag {
                 item.target_scale = 1.0;
@@ -738,6 +856,7 @@ impl DockState {
 
     fn has_pending_animation(&self) -> bool {
         self.drag.is_some()
+            || (self.auto_hide_progress - self.auto_hide_target).abs() > 0.001
             || self
                 .items
                 .iter()
@@ -747,6 +866,18 @@ impl DockState {
     fn step_animation(&mut self) -> bool {
         self.update_targets();
         let mut moving = false;
+        let (ah_moving, ah_snapped) = ease_toward(
+            &mut self.auto_hide_progress,
+            self.auto_hide_target,
+            0.24,
+            0.002,
+        );
+        if ah_moving {
+            moving = true;
+        }
+        if ah_snapped {
+            self.needs_render = true;
+        }
         for item in &mut self.items {
             let (item_moving, snapped) =
                 step_item_motion(&mut item.cur_scale, item.target_scale, &mut item.offset_x);
@@ -772,8 +903,9 @@ impl DockState {
         let wh = self.win_h as f32;
         let ww = self.win_w as f32;
         let bg_h = icon + pad_top + pad_bottom;
-        let bg_y = wh - margin - bg_h;
-        let icon_baseline_y = wh - margin - pad_bottom;
+        let slide_y = compute_autohide_slide_y(self.auto_hide_progress, bg_h + margin + 6.0 * self.scale);
+        let bg_y = wh - margin - bg_h + slide_y;
+        let icon_baseline_y = wh - margin - pad_bottom + slide_y;
         let mut slots = vec![None; self.items.len()];
 
         if let Some(drag) = &self.drag {
@@ -1027,8 +1159,13 @@ impl DockState {
 
         self.hovered_idx = hovered_idx;
 
-        if self.drag.is_none() {
+        if self.drag.is_none() && self.auto_hide_progress <= 0.05 {
             if let Some(idx) = hovered_idx {
+                let rim = if self.palette.is_dark {
+                    Color::from_rgba8(255, 255, 255, 36)
+                } else {
+                    Color::from_rgba8(0, 0, 0, 28)
+                };
                 draw_pill_label(
                     &mut pixmap,
                     &self.items[idx].label,
@@ -1036,7 +1173,9 @@ impl DockState {
                     hovered_rect[1] - 10.0 * self.scale,
                     ww,
                     self.scale,
-                    Color::from_rgba8(255, 255, 255, 36),
+                    self.palette.pill_bg,
+                    self.palette.pill_text,
+                    rim,
                 );
             }
         }
@@ -1098,7 +1237,12 @@ impl DockState {
         let badge = if drag.will_remove {
             Some(("Remove", Color::from_rgba8(255, 69, 58, 190)))
         } else if drag.source_pinned_idx.is_none() && drag.insert_slot.is_some() {
-            Some(("Pin to Dock", Color::from_rgba8(255, 255, 255, 50)))
+            let rim = if self.palette.is_dark {
+                Color::from_rgba8(255, 255, 255, 50)
+            } else {
+                Color::from_rgba8(0, 0, 0, 32)
+            };
+            Some(("Pin to Dock", rim))
         } else {
             None
         };
@@ -1110,6 +1254,8 @@ impl DockState {
                 icon_y - 8.0 * scale,
                 gw as f32,
                 scale,
+                self.palette.pill_bg,
+                self.palette.pill_text,
                 rim,
             );
         }
@@ -1136,6 +1282,7 @@ impl DockState {
 enum RunningClickDecision {
     MinimizeAll,
     ActivateIndex(usize),
+    NewWindow,
     None,
 }
 
@@ -1154,6 +1301,137 @@ fn decide_running_app_click(states: &[(bool, bool)]) -> RunningClickDecision {
     } else {
         RunningClickDecision::ActivateIndex(0)
     }
+}
+
+fn decide_running_click_with_shift(
+    shift_held: bool,
+    states: &[(bool, bool)],
+) -> RunningClickDecision {
+    if shift_held && !states.is_empty() {
+        RunningClickDecision::NewWindow
+    } else {
+        decide_running_app_click(states)
+    }
+}
+
+fn compute_autohide_slide_y(progress: f32, slide_distance: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    p * slide_distance.max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_autohide(
+    auto_hide: bool,
+    fullscreen_lowered: bool,
+    at_bottom_edge: bool,
+    in_keep_zone: bool,
+    interacting: bool,
+    cur_target: f32,
+    now_ms: u64,
+    leave_since: Option<u64>,
+) -> (f32, Option<u64>) {
+    if !auto_hide {
+        return (0.0, None);
+    }
+    if interacting {
+        return (0.0, None);
+    }
+    if fullscreen_lowered && cur_target >= 0.5 && !at_bottom_edge {
+        return (1.0, None);
+    }
+    if at_bottom_edge || (cur_target < 0.5 && in_keep_zone) {
+        return (0.0, None);
+    }
+    if cur_target >= 0.5 {
+        return (1.0, None);
+    }
+    match leave_since {
+        None => (0.0, Some(now_ms)),
+        Some(since) if now_ms.saturating_sub(since) >= AUTOHIDE_HIDE_DELAY_MS => (1.0, None),
+        Some(since) => (0.0, Some(since)),
+    }
+}
+
+fn is_pinnable_drop_path(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    low.ends_with(".exe") || low.ends_with(".lnk")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalDropPlan {
+    PinApps(Vec<String>),
+    OpenFiles(Vec<String>),
+    Ignore,
+}
+
+fn classify_external_drop(paths: &[String], over_item: bool) -> ExternalDropPlan {
+    let clean: Vec<String> = paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return ExternalDropPlan::Ignore;
+    }
+    if clean.iter().all(|p| is_pinnable_drop_path(p)) {
+        ExternalDropPlan::PinApps(clean)
+    } else if over_item {
+        ExternalDropPlan::OpenFiles(clean)
+    } else {
+        ExternalDropPlan::Ignore
+    }
+}
+
+fn insert_dropped_pins(pinned: &mut Vec<String>, paths: &[String], slot: usize) -> bool {
+    let mut dst = slot.min(pinned.len());
+    let mut changed = false;
+    for path in paths {
+        if path.is_empty() || pinned.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            continue;
+        }
+        pinned.insert(dst.min(pinned.len()), path.clone());
+        dst += 1;
+        changed = true;
+    }
+    changed
+}
+
+fn item_launch_target(item: &DockItem) -> Option<String> {
+    if let Some(p) = &item.pinned_path {
+        if !p.is_empty() {
+            return Some(p.clone());
+        }
+    }
+    if let Some(app) = &item.running {
+        if let Some(aumid) = &app.aumid {
+            if !aumid.is_empty() {
+                return Some(format!(r"shell:AppsFolder\{aumid}"));
+            }
+        }
+        if !app.exe.is_empty() {
+            return Some(app.exe.clone());
+        }
+    }
+    None
+}
+
+fn item_file_open_target(item: &DockItem) -> Option<String> {
+    if let Some(app) = &item.running {
+        if !app.exe.is_empty()
+            && !app
+                .exe
+                .to_ascii_lowercase()
+                .ends_with("applicationframehost.exe")
+        {
+            return Some(app.exe.clone());
+        }
+    }
+    if let Some(p) = &item.pinned_path {
+        if !p.is_empty() {
+            return Some(p.clone());
+        }
+    }
+    item_launch_target(item)
 }
 
 fn item_needs_animation(cur_scale: f32, target_scale: f32, offset_x: f32) -> bool {
@@ -1183,6 +1461,7 @@ fn step_item_motion(
     (m_scale || m_off, s_scale || s_off)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pill_label(
     pixmap: &mut Pixmap,
     raw_text: &str,
@@ -1190,6 +1469,8 @@ fn draw_pill_label(
     bottom_y: f32,
     max_width: f32,
     scale: f32,
+    bg_color: Color,
+    text_color: Color,
     rim_color: Color,
 ) {
     let font_px = 12.0 * scale;
@@ -1204,7 +1485,7 @@ fn draw_pill_label(
     let pill_y = (bottom_y - pill_h).max(2.0);
 
     if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 7.0 * scale) {
-        fill_path(pixmap, &pill_path, Color::from_rgba8(28, 28, 30, 236));
+        fill_path(pixmap, &pill_path, bg_color);
         stroke_path(pixmap, &pill_path, rim_color, 1.0 * scale);
     }
     draw_text(
@@ -1214,7 +1495,7 @@ fn draw_pill_label(
         pill_y + pill_py,
         font_px,
         FontKind::Medium,
-        Color::from_rgba8(255, 255, 255, 255),
+        text_color,
     );
 }
 
@@ -1650,6 +1931,7 @@ unsafe extern "system" fn dock_wndproc(
             let mx = (lparam.0 as i16) as f32;
             let my = ((lparam.0 >> 16) as i16) as f32;
             let fg = GetForegroundWindow();
+            let shift_held = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
             let mut hide_ghost: Option<HWND> = None;
             let mut release_cap = false;
@@ -1729,7 +2011,10 @@ unsafe extern "system" fn dock_wndproc(
                         .iter()
                         .map(|&w| (w == fg, IsIconic(w).as_bool()))
                         .collect();
-                    match decide_running_app_click(&states) {
+                    match decide_running_click_with_shift(shift_held, &states) {
+                        RunningClickDecision::NewWindow => item_launch_target(item)
+                            .map(DockAction::Launch)
+                            .unwrap_or(DockAction::None),
                         RunningClickDecision::MinimizeAll => {
                             let to_minimize: Vec<HWND> = app
                                 .windows
@@ -1843,6 +2128,182 @@ unsafe extern "system" fn dock_wndproc(
             finish_cancel_interaction(outcome, false, true);
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            let mx = (lparam.0 as i16) as f32;
+            let my = ((lparam.0 >> 16) as i16) as f32;
+            DOCK.with(|d| {
+                if let Ok(mut guard) = d.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        s.mb_pressed_item_id =
+                            s.hit_test(mx, my).map(|idx| s.items[idx].id.clone());
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let mx = (lparam.0 as i16) as f32;
+            let my = ((lparam.0 >> 16) as i16) as f32;
+            let launch = DOCK.with(|d| {
+                let Ok(mut guard) = d.try_borrow_mut() else {
+                    return None;
+                };
+                let s = guard.as_mut()?;
+                let prev_id = s.mb_pressed_item_id.take()?;
+                let idx = s.hit_test(mx, my)?;
+                let item = &s.items[idx];
+                if item.id != prev_id {
+                    return None;
+                }
+                item_launch_target(item)
+            });
+            if let Some(target) = launch {
+                crate::launcher::open(&target);
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let mut drop_pt = POINT::default();
+            let _ = DragQueryPoint(hdrop, &mut drop_pt);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                }
+            }
+            DragFinish(hdrop);
+
+            let mx = drop_pt.x as f32;
+            let my = drop_pt.y as f32;
+            let mut save_cfg: Option<Config> = None;
+            let mut open_cmd: Option<(String, Vec<String>)> = None;
+            let mut animate = false;
+
+            DOCK.with(|d| {
+                if let Ok(mut guard) = d.try_borrow_mut() {
+                    if let Some(s) = guard.as_mut() {
+                        let hit_idx = s.hit_test(mx, my);
+                        match classify_external_drop(&paths, hit_idx.is_some()) {
+                            ExternalDropPlan::PinApps(apps) => {
+                                let layout = s.compute_slot_layout();
+                                let (icon, gap, _, _, _, _, _) = s.base_metrics();
+                                let pinned_count =
+                                    s.items.iter().filter(|it| it.pinned_index.is_some()).count();
+                                let slot = if pinned_count == 0
+                                    || mx <= layout.pinned_divider_boundary_x + icon * 0.25
+                                {
+                                    compute_drag_slot(
+                                        mx,
+                                        layout.pinned_origin_x,
+                                        icon,
+                                        gap,
+                                        pinned_count,
+                                    )
+                                } else {
+                                    s.cfg.dock.pinned.len()
+                                };
+                                let prev = s.capture_screen_positions();
+                                if insert_dropped_pins(&mut s.cfg.dock.pinned, &apps, slot) {
+                                    save_cfg = Some(s.cfg.clone());
+                                    animate = s.relayout(Some(prev));
+                                }
+                            }
+                            ExternalDropPlan::OpenFiles(files) => {
+                                if let Some(idx) = hit_idx {
+                                    if let Some(target) = item_file_open_target(&s.items[idx]) {
+                                        open_cmd = Some((target, files));
+                                    }
+                                }
+                            }
+                            ExternalDropPlan::Ignore => {}
+                        }
+                    }
+                }
+            });
+
+            if animate {
+                frameclock::set_animating(true);
+            }
+            if let Some(cfg) = save_cfg {
+                commit_config_change(cfg, true);
+            }
+            if let Some((target, files)) = open_cmd {
+                crate::launcher::open_with_files(&target, &files);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_AUTOHIDE_POLL {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let now_ms = GetTickCount64();
+                let mut show_hwnd: Option<HWND> = None;
+                let mut animate = false;
+
+                DOCK.with(|d| {
+                    if let Ok(mut guard) = d.try_borrow_mut() {
+                        if let Some(s) = guard.as_mut() {
+                            if !s.cfg.dock.auto_hide {
+                                return;
+                            }
+                            let trigger_px = (3.0 * s.scale).round().max(2.0) as i32;
+                            let at_bottom_edge = pt.x >= s.mon_left
+                                && pt.x < s.mon_left + s.mon_w
+                                && pt.y >= s.mon_top + s.mon_h - trigger_px
+                                && pt.y <= s.mon_top + s.mon_h + 2;
+                            let pad = (20.0 * s.scale).round() as i32;
+                            let (icon, _, _, pad_top, pad_bottom, _, margin) = s.base_metrics();
+                            let bar_h = (icon + pad_top + pad_bottom + margin).round() as i32;
+                            let in_keep_zone = s.mouse_inside
+                                || (pt.x >= s.win_x - pad
+                                    && pt.x <= s.win_x + s.win_w + pad
+                                    && pt.y >= s.mon_top + s.mon_h - bar_h - pad
+                                    && pt.y <= s.mon_top + s.mon_h + 2);
+                            let interacting =
+                                s.drag.is_some() || s.pressed.is_some() || s.context_menu_open;
+                            let (next_target, next_leave) = evaluate_autohide(
+                                s.cfg.dock.auto_hide,
+                                s.fullscreen_lowered,
+                                at_bottom_edge,
+                                in_keep_zone,
+                                interacting,
+                                s.auto_hide_target,
+                                now_ms,
+                                s.auto_hide_leave_since_ms,
+                            );
+                            s.auto_hide_leave_since_ms = next_leave;
+                            if (next_target - s.auto_hide_target).abs() > 0.001 {
+                                s.auto_hide_target = next_target;
+                                if next_target < 0.5 && s.auto_hide_window_hidden {
+                                    s.auto_hide_window_hidden = false;
+                                    show_hwnd = Some(s.win.hwnd);
+                                    s.needs_render = true;
+                                }
+                                animate = true;
+                            } else if (s.auto_hide_progress - s.auto_hide_target).abs() > 0.002 {
+                                animate = true;
+                            }
+                        }
+                    }
+                });
+
+                if let Some(h) = show_hwnd {
+                    let _ = ShowWindow(h, SW_SHOWNA);
+                }
+                if animate {
+                    frameclock::set_animating(true);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_APPBAR => {
             let code = wparam.0 as u32;
             if code == ABN_POSCHANGED {
@@ -1870,6 +2331,7 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     const CMD_QUIT: usize = 2004;
     const CMD_MOVE_LEFT: usize = 2005;
     const CMD_MOVE_RIGHT: usize = 2006;
+    const CMD_NEW_WINDOW: usize = 2007;
 
     let pinned_len = DOCK.with(|d| {
         d.borrow()
@@ -1879,6 +2341,7 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     });
 
     let mut win_hwnds: Vec<HWND> = Vec::new();
+    let launch_target = item_launch_target(&item);
     if let Some(app) = &item.running {
         for (i, &w) in app.windows.iter().enumerate() {
             let mut title = tracker::window_title(w);
@@ -1894,6 +2357,9 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         }
         if !win_hwnds.is_empty() {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        }
+        if launch_target.is_some() {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_NEW_WINDOW, w!("New Window"));
         }
         let pin_label = if item.pinned_index.is_some() {
             w!("Remove from Dock")
@@ -1933,6 +2399,13 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
     }
 
+    DOCK.with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            if let Some(s) = g.as_mut() {
+                s.context_menu_open = true;
+            }
+        }
+    });
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenuEx(
         hmenu,
@@ -1944,6 +2417,13 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     );
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(hmenu);
+    DOCK.with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            if let Some(s) = g.as_mut() {
+                s.context_menu_open = false;
+            }
+        }
+    });
 
     let id = cmd.0 as usize;
     if id == 0 {
@@ -1959,6 +2439,11 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         CMD_OPEN => {
             if let Some(p) = &item.pinned_path {
                 crate::launcher::open(p);
+            }
+        }
+        CMD_NEW_WINDOW => {
+            if let Some(target) = launch_target {
+                crate::launcher::open(&target);
             }
         }
         CMD_SHOW_EXPLORER => {
@@ -2274,5 +2759,105 @@ mod tests {
 
         // Empty windows list -> None
         assert_eq!(decide_running_app_click(&[]), RunningClickDecision::None);
+    }
+
+    #[test]
+    fn running_click_with_shift_opens_new_window() {
+        assert_eq!(
+            decide_running_click_with_shift(true, &[(true, false)]),
+            RunningClickDecision::NewWindow
+        );
+        assert_eq!(
+            decide_running_click_with_shift(true, &[(false, true)]),
+            RunningClickDecision::NewWindow
+        );
+        assert_eq!(
+            decide_running_click_with_shift(true, &[]),
+            RunningClickDecision::None
+        );
+        assert_eq!(
+            decide_running_click_with_shift(false, &[(true, false)]),
+            RunningClickDecision::MinimizeAll
+        );
+    }
+
+    #[test]
+    fn autohide_evaluation_and_slide_offset() {
+        // Disabled auto-hide always stays visible
+        assert_eq!(
+            evaluate_autohide(false, false, false, false, false, 1.0, 1000, None),
+            (0.0, None)
+        );
+        // Bottom edge reveals immediately
+        assert_eq!(
+            evaluate_autohide(true, false, true, false, false, 1.0, 1000, None),
+            (0.0, None)
+        );
+        // Leaving starts grace timer before hiding
+        assert_eq!(
+            evaluate_autohide(true, false, false, false, false, 0.0, 1000, None),
+            (0.0, Some(1000))
+        );
+        assert_eq!(
+            evaluate_autohide(true, false, false, false, false, 0.0, 1200, Some(1000)),
+            (0.0, Some(1000))
+        );
+        assert_eq!(
+            evaluate_autohide(
+                true,
+                false,
+                false,
+                false,
+                false,
+                0.0,
+                1000 + AUTOHIDE_HIDE_DELAY_MS,
+                Some(1000)
+            ),
+            (1.0, None)
+        );
+        // Interacting (menu/drag) keeps dock visible
+        assert_eq!(
+            evaluate_autohide(true, false, false, false, true, 0.0, 5000, Some(1000)),
+            (0.0, None)
+        );
+        // Fullscreen while hidden stays hidden until bottom edge is hit
+        assert_eq!(
+            evaluate_autohide(true, true, false, true, false, 1.0, 5000, None),
+            (1.0, None)
+        );
+
+        assert_eq!(compute_autohide_slide_y(-0.2, 80.0), 0.0);
+        assert_eq!(compute_autohide_slide_y(0.5, 80.0), 40.0);
+        assert_eq!(compute_autohide_slide_y(1.5, 80.0), 80.0);
+    }
+
+    #[test]
+    fn external_drop_classification_and_pin_insertion() {
+        assert!(is_pinnable_drop_path(r"C:\Apps\Tool.EXE"));
+        assert!(is_pinnable_drop_path(r"C:\Users\me\App.lnk"));
+        assert!(!is_pinnable_drop_path(r"C:\Users\me\notes.txt"));
+
+        assert_eq!(classify_external_drop(&[], true), ExternalDropPlan::Ignore);
+        assert_eq!(
+            classify_external_drop(&[r"C:\a.exe".into(), r"C:\b.lnk".into()], false),
+            ExternalDropPlan::PinApps(vec![r"C:\a.exe".into(), r"C:\b.lnk".into()])
+        );
+        assert_eq!(
+            classify_external_drop(&[r"C:\doc.txt".into()], true),
+            ExternalDropPlan::OpenFiles(vec![r"C:\doc.txt".into()])
+        );
+        assert_eq!(
+            classify_external_drop(&[r"C:\doc.txt".into()], false),
+            ExternalDropPlan::Ignore
+        );
+
+        let mut pinned = vec!["a.exe".into(), "c.exe".into()];
+        assert!(insert_dropped_pins(
+            &mut pinned,
+            &["b.exe".into(), "A.EXE".into(), "d.lnk".into()],
+            1
+        ));
+        assert_eq!(pinned, vec!["a.exe", "b.exe", "d.lnk", "c.exe"]);
+        assert!(!insert_dropped_pins(&mut pinned, &["b.exe".into()], 0));
     }
 }

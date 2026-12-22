@@ -61,8 +61,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, MSG, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    TranslateMessage, MSG, SPI_SETDESKWALLPAPER, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -248,6 +248,7 @@ fn run_shell(demo: DemoMode) {
     }
 
     let cfg = config::load_or_create();
+    theme::apply_win32_menu_theme(&cfg.theme);
     crash::install();
 
     let core_hwnd = match create_core_window() {
@@ -617,6 +618,10 @@ unsafe extern "system" fn core_wndproc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
+            if wparam.0 as u32 == SPI_SETDESKWALLPAPER.0 {
+                log::info!("Wallpaper setting changed");
+                menubar::on_wallpaper_changed();
+            }
             if lparam.0 != 0 {
                 let ptr = lparam.0 as *const u16;
                 let mut len = 0usize;
@@ -626,14 +631,16 @@ unsafe extern "system" fn core_wndproc(
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 if s == "ImmersiveColorSet" {
                     log::info!("Theme setting changed");
-                    dock::on_theme_changed();
-                    menubar::on_theme_changed();
                     let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
                     if let Some(cfg) = cfg {
+                        theme::apply_win32_menu_theme(&cfg.theme);
                         about::on_theme_changed(&cfg);
                         spotlight::on_theme_changed(&cfg);
                         flyout::on_theme_changed(&cfg);
+                        switcher::on_theme_changed(&cfg);
                     }
+                    dock::on_theme_changed();
+                    menubar::on_theme_changed();
                 }
             }
             LRESULT(0)
@@ -696,10 +703,13 @@ fn apply_new_config(new_cfg: Config) {
             }
             taskbar::restore_taskbar_only();
         }
+        theme::apply_win32_menu_theme(&cfg.theme);
         dock::apply_config(&cfg);
         hooks::apply_config(&cfg);
+        about::on_theme_changed(&cfg);
         spotlight::on_theme_changed(&cfg);
         flyout::on_theme_changed(&cfg);
+        switcher::on_theme_changed(&cfg);
         if let Some(h) = core_hwnd {
             menubar::apply_config(&cfg, h);
             if !is_demo_mode() {

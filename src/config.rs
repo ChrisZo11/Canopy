@@ -366,4 +366,15 @@ mod tests {
         assert!(!custom.updates.auto_check);
         assert!(custom.updates.auto_install);
     }
+
+    #[test]
+    fn dock_auto_hide_defaults_false_and_deserializes() {
+        assert!(!DockConfig::default().auto_hide);
+        let parsed: Config = serde_json::from_str("{}").expect("empty config should parse");
+        assert!(!parsed.dock.auto_hide);
+
+        let custom: Config =
+            serde_json::from_str(r#"{"dock":{"autoHide":true}}"#).expect("autoHide should parse");
+        assert!(custom.dock.auto_hide);
+    }
 }

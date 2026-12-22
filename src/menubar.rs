@@ -94,7 +94,9 @@ struct MenuBarState {
     mon_left: i32,
     mon_top: i32,
     mon_w: i32,
+    mon_h: i32,
     bar_h: i32,
+    wallpaper_top_dark: Option<bool>,
     active_app: String,
     battery_pct: Option<u8>,
     battery_charging: bool,
@@ -129,8 +131,9 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         Some(menubar_wndproc),
     )?;
     let hwnd = win.hwnd;
-    let (mon_left, mon_top, mon_w, _, scale) = primary_monitor_info();
+    let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
     let palette = theme::current_palette(&cfg.theme);
+    let wallpaper_top_dark = theme::wallpaper_top_is_dark(mon_w, mon_h);
     let bar_h = dip(cfg.menu_bar.height.max(20) as f32, scale);
     let (bat_present, pct, chg, _) = sysctrl::read_battery();
     let battery_pct = if bat_present { Some(pct) } else { None };
@@ -144,7 +147,9 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         mon_left,
         mon_top,
         mon_w,
+        mon_h,
         bar_h,
+        wallpaper_top_dark,
         active_app: tracker::foreground_app_name(),
         battery_pct,
         battery_charging: chg,
@@ -263,6 +268,18 @@ pub fn on_theme_changed() {
         if let Ok(mut guard) = m.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 s.palette = theme::current_palette(&s.cfg.theme);
+                s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
+                s.render();
+            }
+        }
+    });
+}
+
+pub fn on_wallpaper_changed() {
+    MENUBAR.with(|m| {
+        if let Ok(mut guard) = m.try_borrow_mut() {
+            if let Some(s) = guard.as_mut() {
+                s.wallpaper_top_dark = theme::wallpaper_top_is_dark(s.mon_w, s.mon_h);
                 s.render();
             }
         }
@@ -313,12 +330,14 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
             return None;
         };
         let s = guard.as_mut()?;
-        let (mon_left, mon_top, mon_w, _, scale) = primary_monitor_info();
+        let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
         s.cfg = cfg.clone();
         s.palette = theme::current_palette(&cfg.theme);
         s.mon_left = mon_left;
         s.mon_top = mon_top;
         s.mon_w = mon_w;
+        s.mon_h = mon_h;
+        s.wallpaper_top_dark = theme::wallpaper_top_is_dark(mon_w, mon_h);
         s.scale = scale;
         s.bar_h = dip(cfg.menu_bar.height.max(20) as f32, scale);
         s.render();
@@ -425,16 +444,15 @@ pub fn open_context_menu_from_core() {
 
 impl MenuBarState {
     fn pill_highlight_color(&self, active: bool) -> Color {
-        if self.cfg.menu_bar.transparent {
-            if self.palette.is_dark {
-                Color::from_rgba8(255, 255, 255, if active { 56 } else { 34 })
-            } else {
-                Color::from_rgba8(0, 0, 0, if active { 40 } else { 22 })
-            }
-        } else if self.palette.is_dark {
-            Color::from_rgba8(255, 255, 255, if active { 46 } else { 28 })
+        let dark_bg = if self.cfg.menu_bar.transparent {
+            self.wallpaper_top_dark.unwrap_or(self.palette.is_dark)
         } else {
-            Color::from_rgba8(0, 0, 0, if active { 34 } else { 20 })
+            self.palette.is_dark
+        };
+        if dark_bg {
+            Color::from_rgba8(255, 255, 255, if active { 56 } else { 34 })
+        } else {
+            Color::from_rgba8(0, 0, 0, if active { 38 } else { 20 })
         }
     }
 
@@ -464,38 +482,16 @@ impl MenuBarState {
         let hf = h as f32;
         let transparent = self.cfg.menu_bar.transparent;
 
-        if transparent {
-            // 1/255 alpha keeps the whole bar visually transparent while preserving Win32 mouse hit-testing
-            if let Some(bg) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
-                fill_path(&mut pm, &bg, Color::from_rgba8(0, 0, 0, 1));
-            }
-        } else {
-            if let Some(bg) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
-                fill_path(&mut pm, &bg, self.palette.surface);
-            }
+        let (bg_color, border_color, fg_color, shadow_col) =
+            menubar_style(&self.palette, transparent, self.wallpaper_top_dark);
+        if let Some(bg) = rounded_rect(0.0, 0.0, wf, hf, 0.0) {
+            fill_path(&mut pm, &bg, bg_color);
+        }
+        if let Some(bc) = border_color {
             if let Some(line) = rounded_rect(0.0, hf - 1.0, wf, 1.0, 0.0) {
-                fill_path(&mut pm, &line, self.palette.border);
+                fill_path(&mut pm, &line, bc);
             }
         }
-
-        let fg_color = if transparent {
-            if self.palette.is_dark {
-                Color::from_rgba8(255, 255, 255, 248)
-            } else {
-                self.palette.text
-            }
-        } else {
-            self.palette.text
-        };
-        let shadow_col = if transparent {
-            if self.palette.is_dark {
-                Some(Color::from_rgba8(0, 0, 0, 130))
-            } else {
-                Some(Color::from_rgba8(255, 255, 255, 130))
-            }
-        } else {
-            None
-        };
 
         self.hits.clear();
 
@@ -1390,5 +1386,71 @@ unsafe extern "system" fn menubar_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn menubar_style(
+    palette: &Palette,
+    transparent: bool,
+    wallpaper_top_dark: Option<bool>,
+) -> (Color, Option<Color>, Color, Option<Color>) {
+    if transparent {
+        // 1/255 alpha keeps the whole bar visually transparent while preserving Win32 mouse hit-testing
+        let bg = Color::from_rgba8(0, 0, 0, 1);
+        let dark_bg = wallpaper_top_dark.unwrap_or(palette.is_dark);
+        if dark_bg {
+            (
+                bg,
+                None,
+                Color::from_rgba8(255, 255, 255, 248),
+                Some(Color::from_rgba8(0, 0, 0, 130)),
+            )
+        } else {
+            (
+                bg,
+                None,
+                Color::from_rgba8(24, 24, 28, 255),
+                Some(Color::from_rgba8(255, 255, 255, 110)),
+            )
+        }
+    } else {
+        (palette.surface, Some(palette.border), palette.text, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menubar_style_light_transparent_adapts_to_dark_wallpaper() {
+        let light = theme::current_palette("light");
+        let (bg, border, fg, shadow) = menubar_style(&light, true, Some(true));
+        assert_eq!((bg.alpha() * 255.0).round() as u8, 1);
+        assert!(border.is_none());
+        assert!(fg.red() > 0.9 && fg.green() > 0.9 && fg.blue() > 0.9);
+        assert!(shadow.is_some());
+        assert!(shadow.unwrap().red() < 0.1);
+    }
+
+    #[test]
+    fn menubar_style_light_transparent_adapts_to_bright_wallpaper() {
+        let light = theme::current_palette("light");
+        let (bg, border, fg, shadow) = menubar_style(&light, true, Some(false));
+        assert_eq!((bg.alpha() * 255.0).round() as u8, 1);
+        assert!(border.is_none());
+        assert!(fg.red() < 0.2);
+        assert!(shadow.is_some());
+        assert!(shadow.unwrap().red() > 0.9);
+    }
+
+    #[test]
+    fn menubar_style_non_transparent_uses_surface_and_border() {
+        let light = theme::current_palette("light");
+        let (bg, border, fg, shadow) = menubar_style(&light, false, Some(true));
+        assert_eq!(bg, light.surface);
+        assert_eq!(border, Some(light.border));
+        assert_eq!(fg, light.text);
+        assert!(shadow.is_none());
     }
 }

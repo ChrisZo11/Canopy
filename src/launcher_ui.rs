@@ -362,6 +362,7 @@ enum SliderKind {
 enum ToggleKey {
     Startup,
     HideTaskbar,
+    DockAutoHide,
     MenuBarEnabled,
     MenuBarTransparent,
     Wifi,
@@ -375,9 +376,10 @@ enum ToggleKey {
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 12] = [
+    const ALL: [ToggleKey; 13] = [
         ToggleKey::Startup,
         ToggleKey::HideTaskbar,
+        ToggleKey::DockAutoHide,
         ToggleKey::MenuBarEnabled,
         ToggleKey::MenuBarTransparent,
         ToggleKey::Wifi,
@@ -499,6 +501,7 @@ enum Action {
     RestartShell,
     ToggleStartup,
     ToggleHideTaskbar,
+    ToggleDockAutoHide,
     SetTheme(ThemeChoice),
     SetSlider(SliderKind, f32, f32),
     DragScrollbar,
@@ -803,6 +806,7 @@ fn run_with_options(open_updates_tab: bool) {
 
     let hwnd = win.hwnd;
     let cfg = config::load_or_create();
+    theme::apply_win32_menu_theme(&cfg.theme);
     let run_on_startup = startup::is_enabled();
     let sliders = SliderVisuals::from_cfg(&cfg);
     let toggle_anim = init_toggle_anim(&cfg, run_on_startup);
@@ -897,6 +901,7 @@ fn toggle_state_from(cfg: &Config, run_on_startup: bool, key: ToggleKey) -> bool
     match key {
         ToggleKey::Startup => run_on_startup,
         ToggleKey::HideTaskbar => cfg.hide_taskbar,
+        ToggleKey::DockAutoHide => cfg.dock.auto_hide,
         ToggleKey::MenuBarEnabled => cfg.menu_bar.enabled,
         ToggleKey::MenuBarTransparent => cfg.menu_bar.transparent,
         ToggleKey::Wifi => cfg.menu_bar.show_wifi,
@@ -1116,8 +1121,14 @@ impl LauncherState {
                 self.save_and_apply("Saved & applied");
                 self.request_anim();
             }
+            Action::ToggleDockAutoHide => {
+                self.cfg.dock.auto_hide = !self.cfg.dock.auto_hide;
+                self.save_and_apply("Dock auto-hide updated");
+                self.request_anim();
+            }
             Action::SetTheme(choice) => {
                 self.cfg.theme = choice.as_str().to_string();
+                theme::apply_win32_menu_theme(&self.cfg.theme);
                 self.save_and_apply("Theme updated");
                 crate::about::on_theme_changed(&self.cfg);
             }
@@ -2502,6 +2513,24 @@ impl LauncherState {
         }
 
         y += card1_h + 18.0 * s;
+
+        // Card 1b: Dock Behavior
+        ctx.section_label(x, y, "Behavior");
+        y += 22.0 * s;
+        let beh_row_h = 60.0 * s;
+        ctx.draw_card(x, y, w, beh_row_h);
+        ctx.draw_toggle_row(
+            x,
+            y,
+            w,
+            beh_row_h,
+            "Auto-Hide Dock",
+            "Release bottom screen space and reveal on bottom edge hover",
+            self.cfg.dock.auto_hide,
+            ToggleKey::DockAutoHide,
+            Action::ToggleDockAutoHide,
+        );
+        y += beh_row_h + 18.0 * s;
 
         // Card 2: Pinned Applications
         let hdr_y = y - ctx.scroll_y;
@@ -4920,6 +4949,7 @@ unsafe extern "system" fn launcher_wndproc(
                     LAUNCHER.with(|l| {
                         if let Ok(mut guard) = l.try_borrow_mut() {
                             if let Some(st) = guard.as_mut() {
+                                theme::apply_win32_menu_theme(&st.cfg.theme);
                                 st.render();
                                 crate::about::on_theme_changed(&st.cfg);
                             }

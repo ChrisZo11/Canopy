@@ -280,6 +280,27 @@ fn fit_pixmap_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
     Some(out)
 }
 
+/// Load a lightweight thumbnail/preview of an image file (for wallpaper sampling, etc.).
+pub fn load_image_preview(path: &str, max_dim: u32) -> Option<Pixmap> {
+    if path.is_empty() || max_dim == 0 {
+        return None;
+    }
+    if let Some(pm) = load_shell_icon_with_flags(
+        path,
+        max_dim as i32,
+        SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+    ) {
+        return Some(pm);
+    }
+    let mut header = [0u8; 8];
+    let mut file = std::fs::File::open(path).ok()?;
+    std::io::Read::read_exact(&mut file, &mut header).ok()?;
+    if header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Pixmap::load_png(path).ok();
+    }
+    None
+}
+
 fn load_custom_image(image_path: &str, size: u32) -> Option<Pixmap> {
     if image_path.is_empty() {
         return None;

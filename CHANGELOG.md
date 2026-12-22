@@ -2,6 +2,16 @@
 
 All notable changes to Canopy will be documented in this file.
 
+## [0.3.2] - 2026-12-22
+
+### Added
+- **Dock Auto-Hide & External Drag-and-Drop (`src/dock.rs`, `src/config.rs`, `src/launcher.rs`, `src/launcher_ui.rs`):** Added `dock.autoHide` (configurable in Canopy Launcher) with bottom-edge hover reveal, smooth slide animation, and AppBar work-area release; added external drag-and-drop onto the Dock to pin dropped apps/shortcuts or open dropped files in a Dock app with properly quoted `CommandLineToArgvW` arguments; added Shift-click behavior for running Dock items.
+- **Interactive Wi-Fi Password Prompt, Audio Output Switcher & Bluetooth Toggle (`src/sysctrl.rs`, `src/flyout.rs`, `Cargo.toml`):** Added an inline password prompt with security classification, temporary profile cleanup, error display, and clipboard paste in the Wi-Fi flyout; added audio playback device enumeration and default output switching (`IPolicyConfig`) in the Volume flyout; added Bluetooth device connect/disconnect toggling via `KSPROPSETID_BTAUDIO`, `IOCTL_BTH_DISCONNECT_DEVICE`, and WinRT fallback.
+- **About Canopy Popup & Native Update Dialog (`src/about.rs`, `src/updater.rs`, `src/launcher_ui.rs`, `src/applemenu.rs`, `src/tray.rs`, `build.rs`):** Added a dedicated About Canopy popup, native update prompt dialog, and streamlined Launcher update row.
+
+### Changed & Fixed
+- **Full Light/Dark Theme & Wallpaper-Adaptive Menu Bar (`src/theme.rs`, `src/menubar.rs`, `src/spotlight.rs`, `src/switcher.rs`, `src/gfx/icons.rs`, `src/main.rs`, `src/launcher_ui.rs`):** Made Spotlight, App Switcher, and native Win32 menus (`uxtheme`) follow the active Light/Dark/System theme, and added wallpaper top-strip luminance sampling (`SPI_SETDESKWALLPAPER`) so the transparent Menu Bar adapts text/icon contrast automatically.
+
 ## [0.3.1] - 2026-12-22
 
 ### Changed & Fixed

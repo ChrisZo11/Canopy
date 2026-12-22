@@ -7,16 +7,18 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
+use windows::core::{w, BSTR, GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, VARIANT};
+use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Win32::Devices::Bluetooth::{
-    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
-    BluetoothFindNextDevice, BluetoothFindRadioClose, BLUETOOTH_DEVICE_INFO,
-    BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+    BluetoothEnumerateInstalledServices, BluetoothFindDeviceClose, BluetoothFindFirstDevice,
+    BluetoothFindFirstRadio, BluetoothFindNextDevice, BluetoothFindNextRadio,
+    BluetoothFindRadioClose, BluetoothSetServiceState, BLUETOOTH_DEVICE_INFO,
+    BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS, BLUETOOTH_SERVICE_ENABLE,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
@@ -34,23 +36,36 @@ use windows::Win32::Devices::Properties::{
     DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, POINT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::Media::Audio::{
+    eCommunications, eConsole, eMultimedia, eRender, ERole, IDeviceTopology, IMMDevice,
+    IMMDeviceEnumerator, IPart, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    DEVICE_STATE_UNPLUGGED,
+};
+use windows::Win32::Media::KernelStreaming::{
+    IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET,
+    KSPROPERTY_TYPE_SET,
+};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_any, dot11_BSS_type_independent, dot11_BSS_type_infrastructure,
     wlan_connection_mode_discovery_unsecure, wlan_connection_mode_profile,
     wlan_interface_state_associating, wlan_interface_state_authenticating,
     wlan_interface_state_connected, wlan_interface_state_discovering,
     wlan_interface_state_not_ready, wlan_intf_opcode_current_connection, WlanCloseHandle,
-    WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
-    WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanScan, DOT11_BSS_TYPE, DOT11_SSID,
+    WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
+    WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanScan,
+    WlanSetProfile, DOT11_AUTH_ALGORITHM, DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_OWE,
+    DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA, DOT11_AUTH_ALGO_WPA3,
+    DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK, DOT11_BSS_TYPE,
+    DOT11_CIPHER_ALGORITHM, DOT11_CIPHER_ALGO_CCMP, DOT11_CIPHER_ALGO_CCMP_256,
+    DOT11_CIPHER_ALGO_GCMP, DOT11_CIPHER_ALGO_GCMP_256, DOT11_CIPHER_ALGO_TKIP, DOT11_SSID,
     WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
     WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
-    WLAN_INTERFACE_STATE, WLAN_PROFILE_INFO, WLAN_PROFILE_INFO_LIST,
+    WLAN_INTERFACE_STATE, WLAN_PROFILE_INFO, WLAN_PROFILE_INFO_LIST, WLAN_PROFILE_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -112,6 +127,30 @@ pub enum MediaAction {
     Next,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiAuthKind {
+    Wpa3Sae,
+    Wpa2Psk,
+    WpaPsk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiCipherKind {
+    Aes,
+    Tkip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiSecurity {
+    Open,
+    Personal {
+        auth: WifiAuthKind,
+        cipher: WifiCipherKind,
+    },
+    Enterprise,
+    Unsupported,
+}
+
 #[derive(Debug, Clone)]
 pub struct WifiNetwork {
     pub ssid: String,
@@ -119,6 +158,14 @@ pub struct WifiNetwork {
     pub secured: bool,
     pub connected: bool,
     pub has_profile: bool,
+    pub security: WifiSecurity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,12 +235,16 @@ pub struct SystemSnapshot {
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_scanning: bool,
     pub wifi_connecting_ssid: Option<String>,
+    pub wifi_error: Option<(String, String)>,
     pub bt_available: bool,
     pub bt_on: bool,
     pub bt_devices: Vec<BtDevice>,
+    pub bt_busy_addr: Option<u64>,
+    pub bt_busy_connecting: bool,
     pub volume: f32,
     pub muted: bool,
     pub audio_device: String,
+    pub audio_devices: Vec<AudioDevice>,
     pub brightness_available: bool,
     pub brightness: u8,
     pub dark_mode: bool,
@@ -219,12 +270,16 @@ impl Default for SystemSnapshot {
             wifi_networks: Vec::new(),
             wifi_scanning: false,
             wifi_connecting_ssid: None,
+            wifi_error: None,
             bt_available: false,
             bt_on: false,
             bt_devices: Vec::new(),
+            bt_busy_addr: None,
+            bt_busy_connecting: false,
             volume: 0.5,
             muted: false,
             audio_device: "Speakers".to_string(),
+            audio_devices: Vec::new(),
             brightness_available: false,
             brightness: 100,
             dark_mode: true,
@@ -246,13 +301,32 @@ enum Cmd {
     RefreshAll,
     RefreshWifi(bool),
     RefreshBt,
+    RefreshAudio,
     RefreshBattery,
     SetBrightness(u8),
     SetWifiRadio(bool),
     SetBtRadio(bool),
     ConnectWifi(String, u64),
-    FinishWifiConnect(u64),
+    ConnectWifiWithPassword {
+        ssid: String,
+        password: String,
+        auth: WifiAuthKind,
+        cipher: WifiCipherKind,
+        gen: u64,
+    },
+    FinishWifiConnect {
+        gen: u64,
+        expected_ssid: String,
+        temp_profile: bool,
+    },
     DisconnectWifi,
+    ToggleBtDevice {
+        address: u64,
+        name: String,
+        currently_connected: bool,
+        gen: u64,
+    },
+    FinishBtAction(u64),
     MediaAction(MediaAction),
     Shutdown,
 }
@@ -261,6 +335,7 @@ static SNAPSHOT: OnceLock<Arc<Mutex<SystemSnapshot>>> = OnceLock::new();
 static CMD_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static WORKER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static WIFI_CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
+static BT_ACTION_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn snap_arc() -> &'static Arc<Mutex<SystemSnapshot>> {
     SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(SystemSnapshot::default())))
@@ -276,6 +351,7 @@ fn send_cmd(cmd: Cmd) {
 
 pub fn init(core_hwnd: HWND) {
     let (vol, muted, dev) = read_volume();
+    let audio_devs = enumerate_audio_devices();
     let dark = read_dark_mode();
     let pmode = read_power_mode();
     let (bat_present, bat_pct, bat_chg, bat_rem) = read_battery();
@@ -284,6 +360,7 @@ pub fn init(core_hwnd: HWND) {
         s.volume = vol;
         s.muted = muted;
         s.audio_device = dev;
+        s.audio_devices = audio_devs;
         s.dark_mode = dark;
         s.power_mode = pmode;
         s.battery_present = bat_present;
@@ -363,6 +440,10 @@ pub fn request_bt_refresh() {
     send_cmd(Cmd::RefreshBt);
 }
 
+pub fn request_audio_refresh() {
+    send_cmd(Cmd::RefreshAudio);
+}
+
 pub fn request_battery_refresh() {
     send_cmd(Cmd::RefreshBattery);
 }
@@ -383,32 +464,81 @@ pub fn set_wifi_radio(on: bool) {
         s.wifi_on = on;
         if !on {
             s.wifi_connecting_ssid = None;
+            s.wifi_error = None;
         }
     }
     send_cmd(Cmd::SetWifiRadio(on));
 }
 
 pub fn set_bt_radio(on: bool) {
+    if !on {
+        BT_ACTION_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     if let Ok(mut s) = snap_arc().lock() {
         s.bt_on = on;
+        if !on {
+            s.bt_busy_addr = None;
+        }
     }
     send_cmd(Cmd::SetBtRadio(on));
+}
+
+pub fn clear_wifi_error() {
+    if let Ok(mut s) = snap_arc().lock() {
+        s.wifi_error = None;
+    }
 }
 
 pub fn connect_wifi(ssid: String) {
     let gen = WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if let Ok(mut s) = snap_arc().lock() {
         s.wifi_connecting_ssid = Some(ssid.clone());
+        s.wifi_error = None;
     }
     send_cmd(Cmd::ConnectWifi(ssid, gen));
+}
+
+pub fn connect_wifi_with_password(
+    ssid: String,
+    password: String,
+    auth: WifiAuthKind,
+    cipher: WifiCipherKind,
+) {
+    let gen = WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut s) = snap_arc().lock() {
+        s.wifi_connecting_ssid = Some(ssid.clone());
+        s.wifi_error = None;
+    }
+    send_cmd(Cmd::ConnectWifiWithPassword {
+        ssid,
+        password,
+        auth,
+        cipher,
+        gen,
+    });
 }
 
 pub fn disconnect_wifi() {
     WIFI_CONNECT_GEN.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut s) = snap_arc().lock() {
         s.wifi_connecting_ssid = None;
+        s.wifi_error = None;
     }
     send_cmd(Cmd::DisconnectWifi);
+}
+
+pub fn toggle_bt_device(address: u64, name: String, currently_connected: bool) {
+    let gen = BT_ACTION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut s) = snap_arc().lock() {
+        s.bt_busy_addr = Some(address);
+        s.bt_busy_connecting = !currently_connected;
+    }
+    send_cmd(Cmd::ToggleBtDevice {
+        address,
+        name,
+        currently_connected,
+        gen,
+    });
 }
 
 pub fn media_action(action: MediaAction) {
@@ -419,26 +549,145 @@ pub fn media_action(action: MediaAction) {
 // Instant Main-Thread Controls
 // ============================================================================
 
+// Undocumented Windows COM interface used by mmsys.cpl / System Settings to switch default audio endpoints.
+// Vtable order matches Windows 7/10/11 AudioSes.dll: Release is slot 2, SetDefaultEndpoint is slot 13.
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+unsafe fn read_mmdevice_id(device: &IMMDevice) -> Option<String> {
+    let pwstr = device.GetId().ok()?;
+    if pwstr.is_null() {
+        return None;
+    }
+    let out = pwstr.to_string().ok();
+    windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
+    out
+}
+
+unsafe fn read_mmdevice_name(device: &IMMDevice) -> String {
+    let mut name = String::new();
+    if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
+        if let Ok(mut pv) = store.GetValue(&PKEY_Device_FriendlyName) {
+            if let Ok(pwstr) = PropVariantToStringAlloc(&pv) {
+                if !pwstr.is_null() {
+                    if let Ok(s) = pwstr.to_string() {
+                        name = s;
+                    }
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                }
+            }
+            let _ = PropVariantClear(&mut pv);
+        }
+    }
+    name
+}
+
+fn enumerate_audio_devices() -> Vec<AudioDevice> {
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|d| read_mmdevice_id(&d));
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut devices = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let Some(id) = read_mmdevice_id(&dev) else {
+                continue;
+            };
+            let raw_name = read_mmdevice_name(&dev);
+            let name = if raw_name.is_empty() {
+                "Audio Output".to_string()
+            } else {
+                raw_name
+            };
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            devices.push(AudioDevice {
+                id,
+                name,
+                is_default,
+            });
+        }
+        // Sort stably by name so rows do not jump under the cursor when switching defaults.
+        devices.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        devices
+    }
+}
+
+fn refresh_audio_devices() {
+    let devs = enumerate_audio_devices();
+    let (vol, muted, dev) = read_volume();
+    if let Ok(mut s) = snap_arc().lock() {
+        s.audio_devices = devs;
+        s.volume = vol;
+        s.muted = muted;
+        if !dev.is_empty() {
+            s.audio_device = dev;
+        }
+    }
+}
+
+pub fn set_default_audio_device(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
+    }
+    let id_w: Vec<u16> = OsStr::new(device_id).encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        let Ok(unk): Result<IUnknown, _> =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+        else {
+            log::warn!("CoCreateInstance(CPolicyConfigClient) failed");
+            return false;
+        };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        if unk.query(&IID_IPOLICY_CONFIG, &mut raw).is_err() || raw.is_null() {
+            log::warn!("QueryInterface(IPolicyConfig) failed");
+            return false;
+        }
+        let vtbl = *(raw as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let set_default: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT =
+            std::mem::transmute(*vtbl.add(13));
+        let mut any_ok = false;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if set_default(raw, PCWSTR(id_w.as_ptr()), role).is_ok() {
+                any_ok = true;
+            }
+        }
+        let _ = release(raw);
+        any_ok
+    };
+    if ok {
+        refresh_audio_devices();
+    } else {
+        log::warn!("SetDefaultEndpoint failed for '{device_id}'");
+    }
+    ok
+}
+
 fn endpoint_volume_and_name() -> Option<(IAudioEndpointVolume, String)> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let ep: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-        let mut name = String::new();
-        if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
-            if let Ok(mut pv) = store.GetValue(&PKEY_Device_FriendlyName) {
-                if let Ok(pwstr) = PropVariantToStringAlloc(&pv) {
-                    if !pwstr.is_null() {
-                        if let Ok(s) = pwstr.to_string() {
-                            name = s;
-                        }
-                        windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const c_void));
-                    }
-                }
-                let _ = PropVariantClear(&mut pv);
-            }
-        }
+        let name = read_mmdevice_name(&device);
         Some((ep, name))
     }
 }
@@ -1027,6 +1276,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                 refresh_radios();
                 refresh_wifi(false, &tx);
                 refresh_bluetooth();
+                refresh_audio_devices();
                 refresh_brightness();
                 refresh_media();
                 notify_core(core_raw);
@@ -1039,6 +1289,10 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
             Cmd::RefreshBt => {
                 refresh_radios();
                 refresh_bluetooth();
+                notify_core(core_raw);
+            }
+            Cmd::RefreshAudio => {
+                refresh_audio_devices();
                 notify_core(core_raw);
             }
             Cmd::RefreshBattery => {
@@ -1084,34 +1338,7 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                 }
                 match wlan_connect_ssid(&ssid) {
                     Ok(()) => {
-                        let tx_watch = tx.clone();
-                        let _ = thread::Builder::new()
-                            .name("wifi-connect-watch".into())
-                            .spawn(move || {
-                                for delay_ms in [400_u64, 700, 900, 1100, 1400, 1800, 2200] {
-                                    thread::sleep(Duration::from_millis(delay_ms));
-                                    if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
-                                        return;
-                                    }
-                                    let done = snap_arc()
-                                        .lock()
-                                        .map(|s| {
-                                            !s.wifi_on
-                                                || s.wifi_ssid.as_deref() == Some(ssid.as_str())
-                                        })
-                                        .unwrap_or(false);
-                                    if done {
-                                        return;
-                                    }
-                                    if tx_watch.send(Cmd::RefreshWifi(false)).is_err() {
-                                        return;
-                                    }
-                                }
-                                thread::sleep(Duration::from_millis(500));
-                                if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
-                                    let _ = tx_watch.send(Cmd::FinishWifiConnect(gen));
-                                }
-                            });
+                        spawn_wifi_connect_watch(tx.clone(), ssid, gen, false);
                     }
                     Err(_) => {
                         if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
@@ -1124,12 +1351,60 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                     }
                 }
             }
-            Cmd::FinishWifiConnect(gen) => {
+            Cmd::ConnectWifiWithPassword {
+                ssid,
+                password,
+                auth,
+                cipher,
+                gen,
+            } => {
+                if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
+                    continue;
+                }
+                match wlan_connect_with_password(&ssid, &password, auth, cipher) {
+                    Ok(()) => {
+                        spawn_wifi_connect_watch(tx.clone(), ssid, gen, true);
+                    }
+                    Err(err_msg) => {
+                        if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                            if let Ok(mut s) = snap_arc().lock() {
+                                s.wifi_connecting_ssid = None;
+                                s.wifi_error = Some((ssid, err_msg));
+                            }
+                        }
+                        refresh_wifi(false, &tx);
+                        notify_core(core_raw);
+                    }
+                }
+            }
+            Cmd::FinishWifiConnect {
+                gen,
+                expected_ssid,
+                temp_profile,
+            } => {
                 refresh_wifi(false, &tx);
-                if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
-                    if let Ok(mut s) = snap_arc().lock() {
-                        if s.wifi_connecting_ssid != s.wifi_ssid {
+                let failed = if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                    snap_arc()
+                        .lock()
+                        .map(|s| s.wifi_ssid.as_deref() != Some(expected_ssid.as_str()))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if failed {
+                    if temp_profile {
+                        wlan_delete_profile(&expected_ssid);
+                        refresh_wifi(false, &tx);
+                    }
+                    if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                        if let Ok(mut s) = snap_arc().lock() {
                             s.wifi_connecting_ssid = None;
+                            if temp_profile {
+                                s.wifi_error = Some((
+                                    expected_ssid,
+                                    "Incorrect password or connection failed".to_string(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1139,6 +1414,71 @@ fn worker_loop(rx: Receiver<Cmd>, tx: Sender<Cmd>, core_raw: isize) {
                 wlan_disconnect();
                 thread::sleep(Duration::from_millis(300));
                 refresh_wifi(false, &tx);
+                notify_core(core_raw);
+            }
+            Cmd::ToggleBtDevice {
+                address,
+                name,
+                currently_connected,
+                gen,
+            } => {
+                if BT_ACTION_GEN.load(Ordering::Acquire) != gen {
+                    continue;
+                }
+                let want_connected = !currently_connected;
+                if want_connected {
+                    if !bt_audio_oneshot(address, &name, true) {
+                        bt_connect_fallback(address);
+                    }
+                } else {
+                    let _ = bt_audio_oneshot(address, &name, false);
+                    let _ = bt_ioctl_disconnect(address);
+                }
+                let tx_watch = tx.clone();
+                let _ = thread::Builder::new()
+                    .name("bt-action-watch".into())
+                    .spawn(move || {
+                        for delay_ms in [500_u64, 700, 900, 1200, 1500, 2000] {
+                            thread::sleep(Duration::from_millis(delay_ms));
+                            if BT_ACTION_GEN.load(Ordering::Acquire) != gen {
+                                return;
+                            }
+                            if tx_watch.send(Cmd::RefreshBt).is_err() {
+                                return;
+                            }
+                            let _ = tx_watch.send(Cmd::RefreshAudio);
+                            let done = snap_arc()
+                                .lock()
+                                .map(|s| {
+                                    s.bt_busy_addr != Some(address)
+                                        || s.bt_devices
+                                            .iter()
+                                            .any(|d| d.address == address && d.connected == want_connected)
+                                })
+                                .unwrap_or(false);
+                            if done {
+                                if let Ok(mut s) = snap_arc().lock() {
+                                    if s.bt_busy_addr == Some(address) {
+                                        s.bt_busy_addr = None;
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        if BT_ACTION_GEN.load(Ordering::Acquire) == gen {
+                            let _ = tx_watch.send(Cmd::FinishBtAction(gen));
+                        }
+                    });
+                notify_core(core_raw);
+            }
+            Cmd::FinishBtAction(gen) => {
+                refresh_bluetooth();
+                refresh_audio_devices();
+                if BT_ACTION_GEN.load(Ordering::Acquire) == gen {
+                    if let Ok(mut s) = snap_arc().lock() {
+                        s.bt_busy_addr = None;
+                    }
+                }
                 notify_core(core_raw);
             }
             Cmd::MediaAction(act) => {
@@ -1162,6 +1502,52 @@ fn notify_core(core_raw: isize) {
             let _ = PostMessageW(hwnd, WM_APP_SYSCTRL_UPDATED, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+fn spawn_wifi_connect_watch(tx_watch: Sender<Cmd>, ssid: String, gen: u64, temp_profile: bool) {
+    let delays: &[u64] = if temp_profile {
+        &[500, 800, 1000, 1200, 1500, 1800, 2200]
+    } else {
+        &[400, 700, 900, 1100, 1400, 1800, 2200]
+    };
+    let _ = thread::Builder::new()
+        .name("wifi-connect-watch".into())
+        .spawn(move || {
+            for &delay_ms in delays {
+                thread::sleep(Duration::from_millis(delay_ms));
+                if WIFI_CONNECT_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                let done = snap_arc()
+                    .lock()
+                    .map(|mut s| {
+                        if !s.wifi_on {
+                            return true;
+                        }
+                        if s.wifi_ssid.as_deref() == Some(ssid.as_str()) {
+                            s.wifi_connecting_ssid = None;
+                            s.wifi_error = None;
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if done {
+                    return;
+                }
+                if tx_watch.send(Cmd::RefreshWifi(false)).is_err() {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+            if WIFI_CONNECT_GEN.load(Ordering::Acquire) == gen {
+                let _ = tx_watch.send(Cmd::FinishWifiConnect {
+                    gen,
+                    expected_ssid: ssid,
+                    temp_profile,
+                });
+            }
+        });
 }
 
 // ============================================================================
@@ -1229,6 +1615,177 @@ fn set_winrt_radio(target: RadioKind, on: bool) {
 fn ssid_to_string(len: u32, raw: &[u8; 32]) -> String {
     let n = (len as usize).min(32);
     String::from_utf8_lossy(&raw[..n]).into_owned()
+}
+
+fn map_cipher(cipher: DOT11_CIPHER_ALGORITHM) -> WifiCipherKind {
+    if cipher == DOT11_CIPHER_ALGO_TKIP {
+        WifiCipherKind::Tkip
+    } else if cipher == DOT11_CIPHER_ALGO_CCMP
+        || cipher == DOT11_CIPHER_ALGO_CCMP_256
+        || cipher == DOT11_CIPHER_ALGO_GCMP
+        || cipher == DOT11_CIPHER_ALGO_GCMP_256
+    {
+        WifiCipherKind::Aes
+    } else {
+        WifiCipherKind::Aes
+    }
+}
+
+fn classify_wifi_security(
+    secured: bool,
+    auth: DOT11_AUTH_ALGORITHM,
+    cipher: DOT11_CIPHER_ALGORITHM,
+) -> WifiSecurity {
+    if !secured || auth == DOT11_AUTH_ALGO_80211_OPEN || auth == DOT11_AUTH_ALGO_OWE {
+        WifiSecurity::Open
+    } else if auth == DOT11_AUTH_ALGO_WPA3_SAE {
+        WifiSecurity::Personal {
+            auth: WifiAuthKind::Wpa3Sae,
+            cipher: WifiCipherKind::Aes,
+        }
+    } else if auth == DOT11_AUTH_ALGO_RSNA_PSK {
+        WifiSecurity::Personal {
+            auth: WifiAuthKind::Wpa2Psk,
+            cipher: map_cipher(cipher),
+        }
+    } else if auth == DOT11_AUTH_ALGO_WPA_PSK {
+        WifiSecurity::Personal {
+            auth: WifiAuthKind::WpaPsk,
+            cipher: map_cipher(cipher),
+        }
+    } else if auth == DOT11_AUTH_ALGO_RSNA
+        || auth == DOT11_AUTH_ALGO_WPA
+        || auth == DOT11_AUTH_ALGO_WPA3
+        || auth == DOT11_AUTH_ALGO_WPA3_ENT
+    {
+        WifiSecurity::Enterprise
+    } else {
+        WifiSecurity::Unsupported
+    }
+}
+
+fn auth_rank(auth: WifiAuthKind) -> u8 {
+    match auth {
+        WifiAuthKind::Wpa3Sae => 3,
+        WifiAuthKind::Wpa2Psk => 2,
+        WifiAuthKind::WpaPsk => 1,
+    }
+}
+
+fn merge_wifi_security(a: WifiSecurity, b: WifiSecurity) -> WifiSecurity {
+    match (a, b) {
+        (
+            WifiSecurity::Personal {
+                auth: aa,
+                cipher: ac,
+            },
+            WifiSecurity::Personal {
+                auth: ba,
+                cipher: bc,
+            },
+        ) => {
+            let auth = if auth_rank(ba) > auth_rank(aa) {
+                ba
+            } else {
+                aa
+            };
+            let cipher = if ac == WifiCipherKind::Aes || bc == WifiCipherKind::Aes {
+                WifiCipherKind::Aes
+            } else {
+                WifiCipherKind::Tkip
+            };
+            WifiSecurity::Personal { auth, cipher }
+        }
+        (p @ WifiSecurity::Personal { .. }, _) | (_, p @ WifiSecurity::Personal { .. }) => p,
+        (WifiSecurity::Enterprise, _) | (_, WifiSecurity::Enterprise) => WifiSecurity::Enterprise,
+        (WifiSecurity::Unsupported, _) | (_, WifiSecurity::Unsupported) => {
+            WifiSecurity::Unsupported
+        }
+        (WifiSecurity::Open, WifiSecurity::Open) => WifiSecurity::Open,
+    }
+}
+
+pub(crate) fn validate_wifi_passphrase(password: &str) -> Result<(), &'static str> {
+    let len = password.chars().count();
+    if len < 8 {
+        Err("Password must be at least 8 characters")
+    } else if len > 63 {
+        Err("Password must be 63 characters or fewer")
+    } else {
+        Ok(())
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn ssid_to_hex(ssid: &str) -> String {
+    let mut out = String::with_capacity(ssid.len() * 2);
+    for b in ssid.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+pub(crate) fn build_wlan_profile_xml(
+    ssid: &str,
+    password: &str,
+    auth: WifiAuthKind,
+    cipher: WifiCipherKind,
+) -> String {
+    let ssid_esc = xml_escape(ssid);
+    let pass_esc = xml_escape(password);
+    let hex = ssid_to_hex(ssid);
+    let auth_str = match auth {
+        WifiAuthKind::Wpa3Sae => "WPA3SAE",
+        WifiAuthKind::Wpa2Psk => "WPA2PSK",
+        WifiAuthKind::WpaPsk => "WPAPSK",
+    };
+    let enc_str = match cipher {
+        WifiCipherKind::Aes => "AES",
+        WifiCipherKind::Tkip => "TKIP",
+    };
+    format!(
+        r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+    <name>{ssid_esc}</name>
+    <SSIDConfig>
+        <SSID>
+            <hex>{hex}</hex>
+            <name>{ssid_esc}</name>
+        </SSID>
+    </SSIDConfig>
+    <connectionType>ESS</connectionType>
+    <connectionMode>auto</connectionMode>
+    <MSM>
+        <security>
+            <authEncryption>
+                <authentication>{auth_str}</authentication>
+                <encryption>{enc_str}</encryption>
+                <useOneX>false</useOneX>
+            </authEncryption>
+            <sharedKey>
+                <keyType>passPhrase</keyType>
+                <protected>false</protected>
+                <keyMaterial>{pass_esc}</keyMaterial>
+            </sharedKey>
+        </security>
+    </MSM>
+</WLANProfile>"#
+    )
 }
 
 fn normalize_profile_bss_type(raw: DOT11_BSS_TYPE) -> DOT11_BSS_TYPE {
@@ -1389,6 +1946,11 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                     cur_signal = signal;
                 }
                 let has_profile = (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
+                let security = classify_wifi_security(
+                    secured,
+                    net.dot11DefaultAuthAlgorithm,
+                    net.dot11DefaultCipherAlgorithm,
+                );
 
                 dedup
                     .entry(ssid.clone())
@@ -1397,6 +1959,7 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                         e.connected |= connected;
                         e.has_profile |= has_profile;
                         e.secured |= secured;
+                        e.security = merge_wifi_security(e.security, security);
                     })
                     .or_insert(WifiNetwork {
                         ssid,
@@ -1404,6 +1967,7 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                         secured,
                         connected,
                         has_profile,
+                        security,
                     });
             }
             WlanFreeMemory(net_list_ptr as *const c_void);
@@ -1433,6 +1997,7 @@ fn refresh_wifi(trigger_scan: bool, tx: &Sender<Cmd>) {
                 s.wifi_connecting_ssid = None;
             } else if cur_ssid.is_some() && s.wifi_connecting_ssid == cur_ssid {
                 s.wifi_connecting_ssid = None;
+                s.wifi_error = None;
             } else if os_connecting_ssid.is_some() {
                 s.wifi_connecting_ssid = os_connecting_ssid;
             }
@@ -1578,6 +2143,121 @@ fn wlan_connect_ssid(ssid: &str) -> Result<(), u32> {
         } else {
             Err(rc)
         }
+    }
+}
+
+fn wlan_connect_with_password(
+    ssid: &str,
+    password: &str,
+    auth: WifiAuthKind,
+    cipher: WifiCipherKind,
+) -> Result<(), String> {
+    if let Err(msg) = validate_wifi_passphrase(password) {
+        return Err(msg.to_string());
+    }
+    let xml = build_wlan_profile_xml(ssid, password, auth, cipher);
+    let xml_w: Vec<u16> = OsStr::new(&xml).encode_wide().chain(Some(0)).collect();
+    let ssid_w: Vec<u16> = OsStr::new(ssid).encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = HANDLE::default();
+        let rc = WlanOpenHandle(2, None, &mut neg_ver, &mut handle);
+        if rc != 0 {
+            log::warn!("WlanOpenHandle failed for '{ssid}' (win32 error {rc})");
+            return Err("Wi-Fi service unavailable".to_string());
+        }
+
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let enum_rc = WlanEnumInterfaces(handle, None, &mut list_ptr);
+        if enum_rc != 0 || list_ptr.is_null() {
+            let _ = WlanCloseHandle(handle, None);
+            return Err("No Wi-Fi adapter found".to_string());
+        }
+
+        let Some((guid, _)) = pick_wifi_interface(&*list_ptr) else {
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            return Err("No Wi-Fi adapter found".to_string());
+        };
+
+        let mut reason: u32 = 0;
+        let mut set_rc = WlanSetProfile(
+            handle,
+            &guid,
+            0,
+            PCWSTR(xml_w.as_ptr()),
+            PCWSTR::null(),
+            true,
+            None,
+            &mut reason,
+        );
+        if set_rc == ERROR_ACCESS_DENIED.0 {
+            set_rc = WlanSetProfile(
+                handle,
+                &guid,
+                WLAN_PROFILE_USER,
+                PCWSTR(xml_w.as_ptr()),
+                PCWSTR::null(),
+                true,
+                None,
+                &mut reason,
+            );
+        }
+        if set_rc != 0 {
+            log::warn!("WlanSetProfile failed for '{ssid}' (error {set_rc}, reason {reason})");
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            return Err("Invalid password or profile".to_string());
+        }
+
+        let mut params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: PCWSTR(ssid_w.as_ptr()),
+            pDot11Ssid: std::ptr::null_mut(),
+            pDesiredBssidList: std::ptr::null_mut(),
+            dot11BssType: dot11_BSS_type_infrastructure,
+            dwFlags: 0,
+        };
+        let mut conn_rc = WlanConnect(handle, &guid, &params, None);
+        if conn_rc == ERROR_INVALID_PARAMETER.0 {
+            params.dot11BssType = dot11_BSS_type_any;
+            conn_rc = WlanConnect(handle, &guid, &params, None);
+        }
+        if conn_rc != 0 {
+            log::warn!("WlanConnect failed for '{ssid}' (win32 error {conn_rc}); removing temp profile");
+            let _ = WlanDeleteProfile(handle, &guid, PCWSTR(ssid_w.as_ptr()), None);
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            return Err("Could not connect to network".to_string());
+        }
+
+        log::info!("WlanConnect (inline profile) initiated for '{ssid}'");
+        WlanFreeMemory(list_ptr as *const c_void);
+        let _ = WlanCloseHandle(handle, None);
+        Ok(())
+    }
+}
+
+fn wlan_delete_profile(ssid: &str) {
+    let ssid_w: Vec<u16> = OsStr::new(ssid).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut neg_ver: u32 = 0;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
+            return;
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            if let Some((guid, _)) = pick_wifi_interface(&*list_ptr) {
+                let rc = WlanDeleteProfile(handle, &guid, PCWSTR(ssid_w.as_ptr()), None);
+                if rc != 0 {
+                    log::warn!("WlanDeleteProfile failed for '{ssid}' (win32 error {rc})");
+                }
+            }
+            WlanFreeMemory(list_ptr as *const c_void);
+        }
+        let _ = WlanCloseHandle(handle, None);
     }
 }
 
@@ -1981,8 +2661,235 @@ fn refresh_bluetooth() {
             if has_radio {
                 s.bt_available = true;
             }
+            if let Some(busy_addr) = s.bt_busy_addr {
+                if devices
+                    .iter()
+                    .any(|d| d.address == busy_addr && d.connected == s.bt_busy_connecting)
+                {
+                    s.bt_busy_addr = None;
+                }
+            }
             s.bt_devices = devices;
         }
+    }
+}
+
+const KSPROPSETID_BTAUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
+const KSPROPERTY_ONESHOT_RECONNECT: u32 = 0;
+const KSPROPERTY_ONESHOT_DISCONNECT: u32 = 1;
+const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x0041_000C;
+
+fn bt_topology_matches_device(topo_id: &str, ep_name: &str, address: u64, bt_name: &str) -> bool {
+    if address != 0 {
+        let mac_hex = format!("{address:012x}");
+        if topo_id.to_ascii_lowercase().contains(&mac_hex) {
+            return true;
+        }
+    }
+    let norm_bt = normalize_bt_name(bt_name);
+    if !norm_bt.is_empty() {
+        let norm_ep = normalize_bt_name(ep_name);
+        if !norm_ep.is_empty() && norm_ep == norm_bt {
+            return true;
+        }
+    }
+    false
+}
+
+fn bt_audio_oneshot(address: u64, name: &str, reconnect: bool) -> bool {
+    let prop_id = if reconnect {
+        KSPROPERTY_ONESHOT_RECONNECT
+    } else {
+        KSPROPERTY_ONESHOT_DISCONNECT
+    };
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(collection) = enumerator.EnumAudioEndpoints(
+            eRender,
+            DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0),
+        ) else {
+            return false;
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut any_ok = false;
+        for i in 0..count {
+            let Ok(ep) = collection.Item(i) else {
+                continue;
+            };
+            let ep_name = read_mmdevice_name(&ep);
+            let Ok(topo): Result<IDeviceTopology, _> = ep.Activate(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let conn_count = topo.GetConnectorCount().unwrap_or(0);
+            for ci in 0..conn_count {
+                let Ok(conn) = topo.GetConnector(ci) else {
+                    continue;
+                };
+                let Ok(other) = conn.GetConnectedTo() else {
+                    continue;
+                };
+                let Ok(part): Result<IPart, _> = other.cast() else {
+                    continue;
+                };
+                let Ok(dev_topo) = part.GetTopologyObject() else {
+                    continue;
+                };
+                let Ok(id_pwstr) = dev_topo.GetDeviceId() else {
+                    continue;
+                };
+                let topo_id = if !id_pwstr.is_null() {
+                    let s = id_pwstr.to_string().unwrap_or_default();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(id_pwstr.0 as *const c_void));
+                    s
+                } else {
+                    continue;
+                };
+                if !bt_topology_matches_device(&topo_id, &ep_name, address, name) {
+                    continue;
+                }
+                let id_w: Vec<u16> = OsStr::new(&topo_id).encode_wide().chain(Some(0)).collect();
+                let Ok(filter_dev) = enumerator.GetDevice(PCWSTR(id_w.as_ptr())) else {
+                    continue;
+                };
+                let Ok(ks): Result<IKsControl, _> = filter_dev.Activate(CLSCTX_ALL, None) else {
+                    continue;
+                };
+                let mut bytes: u32 = 0;
+                let mut prop = KSIDENTIFIER {
+                    Anonymous: KSIDENTIFIER_0 {
+                        Anonymous: KSIDENTIFIER_0_0 {
+                            Set: KSPROPSETID_BTAUDIO,
+                            Id: prop_id,
+                            Flags: KSPROPERTY_TYPE_GET,
+                        },
+                    },
+                };
+                let mut ok = ks
+                    .KsProperty(
+                        &prop,
+                        std::mem::size_of::<KSIDENTIFIER>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut bytes,
+                    )
+                    .is_ok();
+                if !ok {
+                    prop.Anonymous.Anonymous.Flags = KSPROPERTY_TYPE_SET;
+                    ok = ks
+                        .KsProperty(
+                            &prop,
+                            std::mem::size_of::<KSIDENTIFIER>() as u32,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut bytes,
+                        )
+                        .is_ok();
+                }
+                if ok {
+                    any_ok = true;
+                }
+            }
+        }
+        any_ok
+    }
+}
+
+fn bt_ioctl_disconnect(address: u64) -> bool {
+    if address == 0 {
+        return false;
+    }
+    unsafe {
+        let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+        };
+        let mut h_radio = HANDLE::default();
+        let Ok(h_find) = BluetoothFindFirstRadio(&radio_params, &mut h_radio) else {
+            return false;
+        };
+        let mut any_ok = false;
+        loop {
+            if !h_radio.is_invalid() {
+                let mut bytes: u32 = 0;
+                if DeviceIoControl(
+                    h_radio,
+                    IOCTL_BTH_DISCONNECT_DEVICE,
+                    Some(&address as *const u64 as *const c_void),
+                    std::mem::size_of::<u64>() as u32,
+                    None,
+                    0,
+                    Some(&mut bytes),
+                    None,
+                )
+                .is_ok()
+                {
+                    any_ok = true;
+                }
+                let _ = CloseHandle(h_radio);
+            }
+            h_radio = HANDLE::default();
+            if BluetoothFindNextRadio(h_find, &mut h_radio).is_err() {
+                break;
+            }
+        }
+        let _ = BluetoothFindRadioClose(h_find);
+        any_ok
+    }
+}
+
+fn bt_connect_fallback(address: u64) {
+    if address == 0 {
+        return;
+    }
+    if let Ok(op) = BluetoothDevice::FromBluetoothAddressAsync(address) {
+        if let Ok(dev) = op.get() {
+            if let Ok(svc_op) = dev.GetRfcommServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
+            {
+                let _ = svc_op.get();
+            }
+        }
+    }
+    unsafe {
+        let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+        };
+        let mut h_radio = HANDLE::default();
+        let Ok(h_find) = BluetoothFindFirstRadio(&radio_params, &mut h_radio) else {
+            return;
+        };
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        info.Address.Anonymous.ullLong = address;
+        if !h_radio.is_invalid() {
+            let mut count: u32 = 0;
+            let _ = BluetoothEnumerateInstalledServices(h_radio, &info, &mut count, None);
+            if count > 0 && count <= 32 {
+                let mut guids = vec![GUID::zeroed(); count as usize];
+                if BluetoothEnumerateInstalledServices(
+                    h_radio,
+                    &info,
+                    &mut count,
+                    Some(guids.as_mut_ptr()),
+                ) == 0
+                {
+                    for guid in guids.iter().take(count as usize) {
+                        let _ = BluetoothSetServiceState(
+                            h_radio,
+                            &info,
+                            guid,
+                            BLUETOOTH_SERVICE_ENABLE,
+                        );
+                    }
+                }
+            }
+            let _ = CloseHandle(h_radio);
+        }
+        let _ = BluetoothFindRadioClose(h_find);
     }
 }
 
@@ -2534,5 +3441,144 @@ mod tests {
     fn read_battery_details_does_not_panic() {
         let d = read_battery_details();
         println!("Live battery details: {d:?}");
+    }
+
+    #[test]
+    fn wifi_security_classification_and_merge() {
+        assert_eq!(
+            classify_wifi_security(false, DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_CCMP),
+            WifiSecurity::Open
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_OWE, DOT11_CIPHER_ALGO_CCMP),
+            WifiSecurity::Open
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_TKIP),
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa3Sae,
+                cipher: WifiCipherKind::Aes,
+            }
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP),
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa2Psk,
+                cipher: WifiCipherKind::Aes,
+            }
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_WPA_PSK, DOT11_CIPHER_ALGO_TKIP),
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::WpaPsk,
+                cipher: WifiCipherKind::Tkip,
+            }
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP),
+            WifiSecurity::Enterprise
+        );
+        assert_eq!(
+            classify_wifi_security(true, DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_GCMP_256),
+            WifiSecurity::Enterprise
+        );
+
+        let merged = merge_wifi_security(
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa2Psk,
+                cipher: WifiCipherKind::Tkip,
+            },
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa3Sae,
+                cipher: WifiCipherKind::Aes,
+            },
+        );
+        assert_eq!(
+            merged,
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa3Sae,
+                cipher: WifiCipherKind::Aes,
+            }
+        );
+        assert_eq!(
+            merge_wifi_security(
+                WifiSecurity::Open,
+                WifiSecurity::Personal {
+                    auth: WifiAuthKind::Wpa2Psk,
+                    cipher: WifiCipherKind::Aes,
+                }
+            ),
+            WifiSecurity::Personal {
+                auth: WifiAuthKind::Wpa2Psk,
+                cipher: WifiCipherKind::Aes,
+            }
+        );
+        assert_eq!(
+            merge_wifi_security(WifiSecurity::Open, WifiSecurity::Enterprise),
+            WifiSecurity::Enterprise
+        );
+    }
+
+    #[test]
+    fn wifi_passphrase_validation_and_xml_generation() {
+        assert!(validate_wifi_passphrase("short").is_err());
+        assert!(validate_wifi_passphrase("12345678").is_ok());
+        assert!(validate_wifi_passphrase(&"a".repeat(63)).is_ok());
+        assert!(validate_wifi_passphrase(&"a".repeat(64)).is_err());
+
+        assert_eq!(xml_escape(r#"A&B<C>"D'E"#), "A&amp;B&lt;C&gt;&quot;D&apos;E");
+        assert_eq!(ssid_to_hex("Home"), "486F6D65");
+
+        let xml_wpa2 = build_wlan_profile_xml(
+            "Cafe & Co",
+            "p<a&s\"s'w>d",
+            WifiAuthKind::Wpa2Psk,
+            WifiCipherKind::Aes,
+        );
+        assert!(xml_wpa2.contains("<name>Cafe &amp; Co</name>"));
+        assert!(xml_wpa2.contains("<hex>43616665202620436F</hex>"));
+        assert!(xml_wpa2.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(xml_wpa2.contains("<encryption>AES</encryption>"));
+        assert!(xml_wpa2.contains("<useOneX>false</useOneX>"));
+        assert!(xml_wpa2.contains("<keyMaterial>p&lt;a&amp;s&quot;s&apos;w&gt;d</keyMaterial>"));
+
+        let xml_wpa3 = build_wlan_profile_xml(
+            "Home6G",
+            "correcthorse",
+            WifiAuthKind::Wpa3Sae,
+            WifiCipherKind::Aes,
+        );
+        assert!(xml_wpa3.contains("<authentication>WPA3SAE</authentication>"));
+
+        let xml_tkip = build_wlan_profile_xml(
+            "Legacy",
+            "12345678",
+            WifiAuthKind::WpaPsk,
+            WifiCipherKind::Tkip,
+        );
+        assert!(xml_tkip.contains("<authentication>WPAPSK</authentication>"));
+        assert!(xml_tkip.contains("<encryption>TKIP</encryption>"));
+    }
+
+    #[test]
+    fn bt_topology_matching_by_mac_and_name() {
+        assert!(bt_topology_matches_device(
+            r"{2}.\\?\bthhenum#dev_aabbccddeeff#8&1234",
+            "Speakers",
+            0x0000_AABB_CCDD_EEFF,
+            "My Buds"
+        ));
+        assert!(bt_topology_matches_device(
+            r"{2}.\\?\other#device",
+            "WH-1000XM5 Hands-Free AG",
+            0x0000_1122_3344_5566,
+            "WH-1000XM5"
+        ));
+        assert!(!bt_topology_matches_device(
+            r"{2}.\\?\hdaudio#func_01",
+            "Realtek Speakers",
+            0x0000_AABB_CCDD_EEFF,
+            "WH-1000XM5"
+        ));
     }
 }

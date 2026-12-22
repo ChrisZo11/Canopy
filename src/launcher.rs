@@ -19,6 +19,50 @@ pub fn open(target: impl AsRef<OsStr>) {
     open_with_args(target.as_ref(), None);
 }
 
+/// Opens `target` with one or more file paths properly quoted as command-line arguments.
+pub fn open_with_files(target: impl AsRef<OsStr>, files: &[String]) {
+    if files.is_empty() {
+        open(target);
+        return;
+    }
+    let args = format_file_args(files);
+    open_with_args(target.as_ref(), Some(OsStr::new(&args)));
+}
+
+/// Formats file paths using Windows `CommandLineToArgvW` quoting rules.
+pub(crate) fn format_file_args(files: &[String]) -> String {
+    let mut parts = Vec::with_capacity(files.len());
+    for file in files {
+        let mut out = String::with_capacity(file.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in file.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+        // Double trailing backslashes so they do not escape the closing quote.
+        for _ in 0..backslashes * 2 {
+            out.push('\\');
+        }
+        out.push('"');
+        parts.push(out);
+    }
+    parts.join(" ")
+}
+
 /// Reveals the given file or directory in Windows Explorer (`explorer.exe /select,"<path>"`).
 pub fn reveal_in_explorer(path: impl AsRef<OsStr>) {
     let mut arg = OsString::from("/select,\"");
@@ -117,5 +161,26 @@ fn fallback_shell_execute(target_w: &[u16], args_w: Option<&[u16]>) {
     };
     if (hinst.0 as isize) <= 32 {
         log::warn!("ShellExecuteW failed with code {}", hinst.0 as isize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_file_args_quotes_spaces_multiple_and_trailing_backslash() {
+        assert_eq!(format_file_args(&[]), "");
+        assert_eq!(
+            format_file_args(&[r"C:\My Docs\note.txt".to_string()]),
+            r#""C:\My Docs\note.txt""#
+        );
+        assert_eq!(
+            format_file_args(&[
+                r"C:\a b\one.png".to_string(),
+                r"D:\folder with space\".to_string(),
+            ]),
+            r#""C:\a b\one.png" "D:\folder with space\\""#
+        );
     }
 }

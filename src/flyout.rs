@@ -8,26 +8,35 @@ use crate::gfx::shapes::{
 };
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
 use crate::menubar;
-use crate::sysctrl::{self, BtDeviceKind, MediaAction, PowerMode, SystemSnapshot};
+use crate::sysctrl::{
+    self, BtDeviceKind, MediaAction, PowerMode, SystemSnapshot, WifiAuthKind, WifiCipherKind,
+    WifiSecurity,
+};
 use crate::systray::{self, TrayClickKind};
 use crate::theme::{self, Palette};
 use std::cell::RefCell;
 use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, IsWindowVisible, KillTimer, SetTimer, ShowWindow, SW_HIDE, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const TIMER_FLYOUT_TICK: usize = 40;
+const TIMER_FLYOUT_CARET: usize = 41;
+const CF_UNICODETEXT: u32 = 13;
+const WIFI_PASSWORD_MAX_CHARS: usize = 63;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutKind {
@@ -62,7 +71,22 @@ enum HitAction {
     RefreshWifi,
     RefreshBt,
     ConnectWifi(String),
+    PromptWifiPassword {
+        ssid: String,
+        auth: WifiAuthKind,
+        cipher: WifiCipherKind,
+    },
+    ToggleWifiPasswordMask,
+    CancelWifiPassword,
+    SubmitWifiPassword,
+    WifiPasswordField,
     DisconnectWifi,
+    SetAudioDevice(String),
+    ToggleBtDevice {
+        address: u64,
+        name: String,
+        connected: bool,
+    },
     PrevMonth,
     NextMonth,
     ResetMonth,
@@ -79,6 +103,131 @@ struct HitItem {
     hover_radius: f32,
     hover_highlight: bool,
     action: HitAction,
+}
+
+struct TextInputState {
+    text: String,
+    cursor: usize, // char index in 0..=text.chars().count()
+}
+
+impl TextInputState {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+        }
+    }
+
+    fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.text.len())
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        if ch.is_control() || self.char_count() >= WIFI_PASSWORD_MAX_CHARS {
+            return;
+        }
+        let idx = self.byte_index(self.cursor);
+        self.text.insert(idx, ch);
+        self.cursor += 1;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            if !ch.is_control() {
+                if self.char_count() >= WIFI_PASSWORD_MAX_CHARS {
+                    break;
+                }
+                self.insert_char(ch);
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.byte_index(self.cursor - 1);
+        let end = self.byte_index(self.cursor);
+        self.text.drain(start..end);
+        self.cursor -= 1;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.char_count() {
+            return;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.text.drain(start..end);
+    }
+
+    fn delete_prev_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut new_cur = self.cursor;
+        while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
+            new_cur -= 1;
+        }
+        while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
+            new_cur -= 1;
+        }
+        let start = self.byte_index(new_cur);
+        let end = self.byte_index(self.cursor);
+        self.text.drain(start..end);
+        self.cursor = new_cur;
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.char_count());
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.char_count();
+    }
+
+    fn display_text(&self, masked: bool) -> String {
+        if masked {
+            "•".repeat(self.char_count())
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn prefix_before_cursor(&self, masked: bool) -> String {
+        if masked {
+            "•".repeat(self.cursor)
+        } else {
+            self.text.chars().take(self.cursor).collect()
+        }
+    }
+}
+
+struct WifiPasswordPrompt {
+    ssid: String,
+    auth: WifiAuthKind,
+    cipher: WifiCipherKind,
+    input: TextInputState,
+    show_password: bool,
+    caret_on: bool,
+    local_error: Option<String>,
 }
 
 struct FlyoutState {
@@ -109,6 +258,8 @@ struct FlyoutState {
     dragging: Option<DragTarget>,
     brightness_track: Option<(f32, f32)>,
     volume_track: Option<(f32, f32)>,
+    wifi_prompt: Option<WifiPasswordPrompt>,
+    bt_refresh_ticks: u32,
 }
 
 thread_local! {
@@ -129,7 +280,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
             win,
             core_hwnd,
             cfg: cfg.clone(),
-            palette: theme::light_popup_palette(),
+            palette: theme::current_palette(&cfg.theme),
             scale,
             mon_left,
             mon_top,
@@ -152,6 +303,8 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
             dragging: None,
             brightness_track: None,
             volume_track: None,
+            wifi_prompt: None,
+            bt_refresh_ticks: 0,
         });
     });
     Ok(())
@@ -162,6 +315,7 @@ pub fn destroy() {
     if let Some(h) = hwnd {
         unsafe {
             let _ = KillTimer(h, TIMER_FLYOUT_TICK);
+            let _ = KillTimer(h, TIMER_FLYOUT_CARET);
         }
     }
 }
@@ -206,7 +360,11 @@ fn open_kind(
     demo_no_activate: bool,
 ) {
     match kind {
-        FlyoutKind::ControlCenter | FlyoutKind::Volume => {
+        FlyoutKind::ControlCenter => {
+            sysctrl::request_refresh_all();
+        }
+        FlyoutKind::Volume => {
+            sysctrl::request_audio_refresh();
             sysctrl::request_refresh_all();
         }
         FlyoutKind::Battery => {
@@ -233,7 +391,7 @@ fn open_kind(
         s.mon_w = mon_w;
         s.mon_h = mon_h;
         s.scale = scale;
-        s.palette = theme::light_popup_palette();
+        s.palette = theme::current_palette(&s.cfg.theme);
         s.visible_kind = Some(kind);
         s.from_cc = from_cc;
         s.anchor_cx = anchor_cx;
@@ -241,6 +399,8 @@ fn open_kind(
         s.scroll_offset = 0;
         s.hovered_idx = None;
         s.dragging = None;
+        s.wifi_prompt = None;
+        s.bt_refresh_ticks = 0;
         if kind == FlyoutKind::Calendar {
             s.cal_year = st_now.wYear as i32;
             s.cal_month = st_now.wMonth as u32;
@@ -253,6 +413,7 @@ fn open_kind(
         menubar::set_active_flyout(Some(kind));
         activate::show(hwnd, !demo_no_activate);
         unsafe {
+            let _ = KillTimer(hwnd, TIMER_FLYOUT_CARET);
             let _ = SetTimer(hwnd, TIMER_FLYOUT_TICK, 1000, None);
         }
     }
@@ -269,11 +430,13 @@ pub fn hide() {
         s.from_cc = false;
         s.hovered_idx = None;
         s.dragging = None;
+        s.wifi_prompt = None;
         Some((s.win.hwnd, was_visible))
     });
     if let Some((hwnd, was_visible)) = info {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_FLYOUT_TICK);
+            let _ = KillTimer(hwnd, TIMER_FLYOUT_CARET);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         if was_visible {
@@ -311,7 +474,7 @@ pub fn on_theme_changed(cfg: &Config) {
         if let Ok(mut guard) = f.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 s.cfg = cfg.clone();
-                s.palette = theme::light_popup_palette();
+                s.palette = theme::current_palette(&cfg.theme);
                 if s.visible_kind.is_some() {
                     s.render();
                 }
@@ -403,17 +566,27 @@ impl FlyoutState {
                 }
             }
             FlyoutKind::Wifi => {
-                let rows = visible_wifi_rows(&snap).min(7).max(1) as f32;
-                let conn_extra = if snap.wifi_on && snap.wifi_ssid.is_some() {
-                    58.0
-                } else {
-                    0.0
-                };
-                if snap.wifi_on {
-                    118.0 + conn_extra + rows * 34.0
-                } else {
-                    148.0
+                // Drop prompt automatically if Wi-Fi was turned off or already connected to that SSID.
+                if let Some(ref prompt) = self.wifi_prompt {
+                    if !snap.wifi_on || snap.wifi_ssid.as_deref() == Some(prompt.ssid.as_str()) {
+                        self.wifi_prompt = None;
+                    }
                 }
+                let (prompt_visible, prompt_has_err) = if let Some(ref p) = self.wifi_prompt {
+                    let net_visible = snap
+                        .wifi_networks
+                        .iter()
+                        .any(|n| !n.connected && n.ssid == p.ssid);
+                    let has_err = p.local_error.is_some()
+                        || snap
+                            .wifi_error
+                            .as_ref()
+                            .is_some_and(|(s, _)| s == &p.ssid);
+                    (net_visible, has_err)
+                } else {
+                    (false, false)
+                };
+                compute_wifi_flyout_height_dip(&snap, prompt_visible, prompt_has_err)
             }
             FlyoutKind::Bluetooth => {
                 let rows = snap.bt_devices.len().min(7).max(1) as f32;
@@ -423,7 +596,7 @@ impl FlyoutState {
                     144.0
                 }
             }
-            FlyoutKind::Volume => 228.0,
+            FlyoutKind::Volume => compute_volume_flyout_height_dip(snap.audio_devices.len()),
             FlyoutKind::Battery => compute_battery_layout(&snap).total_height_dip,
             FlyoutKind::Calendar => 324.0,
         };
@@ -760,11 +933,12 @@ impl FlyoutState {
             format!("{}%", (snap.volume * 100.0).round() as u8)
         };
         let (vlw, _) = measure(&vol_lbl, 11.0 * s, FontKind::Regular);
+        let chev_reserve = 14.0 * s;
         let dev_fitted = fit_ellipsis(
             &snap.audio_device,
             11.0 * s,
             FontKind::Regular,
-            (iw - 96.0 * s - vlw).max(40.0 * s),
+            (iw - 96.0 * s - vlw - chev_reserve).max(40.0 * s),
         );
         draw_text(
             pm,
@@ -778,11 +952,28 @@ impl FlyoutState {
         draw_text(
             pm,
             &vol_lbl,
-            x1 + iw - 12.0 * s - vlw,
+            x1 + iw - 12.0 * s - chev_reserve - vlw,
             sy + 8.5 * s,
             11.0 * s,
             FontKind::Regular,
             self.palette.text_dim,
+        );
+        draw_chevron(
+            pm,
+            x1 + iw - 12.0 * s,
+            sy + 15.0 * s,
+            s * 0.85,
+            false,
+            self.palette.text_dim,
+        );
+        self.push_hit(
+            x1 + 2.0 * s,
+            sy + 2.0 * s,
+            x1 + iw - 2.0 * s,
+            sy + 25.0 * s,
+            7.0 * s,
+            true,
+            HitAction::OpenSubFlyout(FlyoutKind::Volume),
         );
         draw_speaker_icon(
             pm,
@@ -1249,30 +1440,76 @@ impl FlyoutState {
                 if self.scroll_offset > max_off {
                     self.scroll_offset = max_off;
                 }
+                // Keep the prompted network visible across periodic scans.
+                if let Some(ref prompt) = self.wifi_prompt {
+                    if let Some(pos) = others.iter().position(|n| n.ssid == prompt.ssid) {
+                        if pos < self.scroll_offset {
+                            self.scroll_offset = pos;
+                        } else if pos >= self.scroll_offset + 7 {
+                            self.scroll_offset = (pos - 6).min(max_off);
+                        }
+                    }
+                }
+                let prompt_snapshot = self.wifi_prompt.as_ref().map(|p| {
+                    let err = p.local_error.clone().or_else(|| {
+                        snap.wifi_error
+                            .as_ref()
+                            .filter(|(ssid, _)| ssid == &p.ssid)
+                            .map(|(_, msg)| msg.clone())
+                    });
+                    (
+                        p.ssid.clone(),
+                        p.show_password,
+                        p.caret_on,
+                        p.input.display_text(!p.show_password),
+                        p.input.prefix_before_cursor(!p.show_password),
+                        p.input.text.is_empty(),
+                        err,
+                    )
+                });
                 for net in others.iter().skip(self.scroll_offset).take(7) {
                     let row_h = 34.0 * s;
                     draw_signal_bars(pm, pad + 6.0 * s, y + row_h * 0.5, s, net.signal, self.palette.text);
                     let is_connecting =
                         snap.wifi_connecting_ssid.as_deref() == Some(net.ssid.as_str());
+                    let is_prompted = prompt_snapshot
+                        .as_ref()
+                        .is_some_and(|(ps, ..)| ps == &net.ssid);
                     let badge = if is_connecting {
                         "Connecting…"
                     } else if net.has_profile {
                         "Saved"
                     } else if net.secured {
-                        "Secured"
+                        match net.security {
+                            WifiSecurity::Enterprise => "Enterprise",
+                            _ => "Secured",
+                        }
                     } else {
                         "Open"
                     };
                     let (bw, _) = measure(badge, 10.5 * s, FontKind::Regular);
                     let max_name = wf - pad * 2.0 - 34.0 * s - bw - 12.0 * s;
-                    let name_fit = fit_ellipsis(&net.ssid, 12.0 * s, FontKind::Regular, max_name);
+                    let name_fit = fit_ellipsis(
+                        &net.ssid,
+                        12.0 * s,
+                        if is_prompted {
+                            FontKind::Bold
+                        } else {
+                            FontKind::Regular
+                        },
+                        max_name,
+                    );
                     draw_text(
                         pm,
                         &name_fit,
                         pad + 28.0 * s,
                         y + 9.0 * s,
                         12.0 * s,
-                        FontKind::Regular,
+                        if is_prompted {
+                            FontKind::Bold
+                        } else {
+                            FontKind::Regular
+                        },
                         self.palette.text,
                     );
                     draw_text(
@@ -1290,11 +1527,245 @@ impl FlyoutState {
                     );
                     let act = if net.has_profile || !net.secured {
                         HitAction::ConnectWifi(net.ssid.clone())
+                    } else if let WifiSecurity::Personal { auth, cipher } = net.security {
+                        HitAction::PromptWifiPassword {
+                            ssid: net.ssid.clone(),
+                            auth,
+                            cipher,
+                        }
                     } else {
                         HitAction::OpenUri("ms-settings:network-wifi")
                     };
                     self.push_hit(pad, y, wf - pad, y + row_h, 7.0 * s, true, act);
                     y += row_h;
+
+                    if is_prompted {
+                        if let Some((_, show_pw, caret_on, display, prefix, is_empty, err_opt)) =
+                            &prompt_snapshot
+                        {
+                            let has_err = err_opt.is_some();
+                            let card_h = (if has_err { 104.0 } else { 86.0 }) * s;
+                            let card_w = wf - pad * 2.0;
+                            let cx = pad;
+                            let cy = y + 2.0 * s;
+                            self.draw_subcard(pm, cx, cy, card_w, card_h - 4.0 * s);
+
+                            let in_pad = 8.0 * s;
+                            let toggle_w = 46.0 * s;
+                            let field_h = 28.0 * s;
+                            let field_x = cx + in_pad;
+                            let field_y = cy + in_pad;
+                            let field_w = card_w - in_pad * 2.0 - toggle_w - 6.0 * s;
+
+                            if let Some(fp) = rounded_rect(field_x, field_y, field_w, field_h, 7.0 * s) {
+                                fill_path(pm, &fp, self.card_bg());
+                                stroke_path(pm, &fp, self.palette.accent, 1.2 * s);
+                            }
+                            self.push_hit(
+                                field_x,
+                                field_y,
+                                field_x + field_w,
+                                field_y + field_h,
+                                7.0 * s,
+                                false,
+                                HitAction::WifiPasswordField,
+                            );
+
+                            let font_px = 11.5 * s;
+                            let text_pad_x = 8.0 * s;
+                            let max_text_w = (field_w - text_pad_x * 2.0).max(20.0 * s);
+                            let (_, lh) = measure("Ag", font_px, FontKind::Regular);
+                            let text_y = field_y + (field_h - lh) * 0.5;
+
+                            if *is_empty {
+                                draw_text(
+                                    pm,
+                                    "Enter password",
+                                    field_x + text_pad_x,
+                                    text_y,
+                                    font_px,
+                                    FontKind::Regular,
+                                    self.palette.text_dim,
+                                );
+                                if *caret_on && !is_connecting {
+                                    if let Some(cp) = rounded_rect(
+                                        field_x + text_pad_x,
+                                        field_y + 6.0 * s,
+                                        1.4 * s,
+                                        field_h - 12.0 * s,
+                                        0.7 * s,
+                                    ) {
+                                        fill_path(pm, &cp, self.palette.accent);
+                                    }
+                                }
+                            } else {
+                                let (prefix_w, _) = measure(prefix, font_px, FontKind::Regular);
+                                // Scroll visible slice from the left so the caret always stays inside the box.
+                                let scroll_left = (prefix_w - max_text_w + 3.0 * s).max(0.0);
+                                let mut start_char = 0usize;
+                                let mut skipped_w = 0.0f32;
+                                if scroll_left > 0.0 {
+                                    for ch in display.chars() {
+                                        let (cw, _) =
+                                            measure(&ch.to_string(), font_px, FontKind::Regular);
+                                        skipped_w += cw;
+                                        start_char += 1;
+                                        if skipped_w >= scroll_left {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let mut visible = String::new();
+                                let mut vis_w = 0.0f32;
+                                for ch in display.chars().skip(start_char) {
+                                    let (cw, _) =
+                                        measure(&ch.to_string(), font_px, FontKind::Regular);
+                                    if vis_w + cw > max_text_w && !visible.is_empty() {
+                                        break;
+                                    }
+                                    visible.push(ch);
+                                    vis_w += cw;
+                                }
+                                draw_text(
+                                    pm,
+                                    &visible,
+                                    field_x + text_pad_x,
+                                    text_y,
+                                    font_px,
+                                    FontKind::Regular,
+                                    self.palette.text,
+                                );
+                                if *caret_on && !is_connecting {
+                                    let caret_x = (field_x + text_pad_x + (prefix_w - skipped_w))
+                                        .clamp(
+                                            field_x + text_pad_x,
+                                            field_x + field_w - text_pad_x,
+                                        );
+                                    if let Some(cp) = rounded_rect(
+                                        caret_x,
+                                        field_y + 6.0 * s,
+                                        1.4 * s,
+                                        field_h - 12.0 * s,
+                                        0.7 * s,
+                                    ) {
+                                        fill_path(pm, &cp, self.palette.accent);
+                                    }
+                                }
+                            }
+
+                            // Show / Hide pill toggle
+                            let tx = field_x + field_w + 6.0 * s;
+                            let t_lbl = if *show_pw { "Hide" } else { "Show" };
+                            if let Some(tp) = rounded_rect(tx, field_y, toggle_w, field_h, 7.0 * s)
+                            {
+                                fill_path(pm, &tp, self.inactive_badge_bg());
+                            }
+                            let (tlw, tlh) = measure(t_lbl, 10.5 * s, FontKind::Medium);
+                            draw_text(
+                                pm,
+                                t_lbl,
+                                tx + (toggle_w - tlw) * 0.5,
+                                field_y + (field_h - tlh) * 0.5,
+                                10.5 * s,
+                                FontKind::Medium,
+                                self.palette.text,
+                            );
+                            self.push_hit(
+                                tx,
+                                field_y,
+                                tx + toggle_w,
+                                field_y + field_h,
+                                7.0 * s,
+                                true,
+                                HitAction::ToggleWifiPasswordMask,
+                            );
+
+                            let mut btn_row_y = field_y + field_h + 8.0 * s;
+                            if let Some(err) = err_opt {
+                                let err_col = if self.palette.is_dark {
+                                    Color::from_rgba8(245, 92, 82, 255)
+                                } else {
+                                    Color::from_rgba8(210, 44, 36, 255)
+                                };
+                                let err_fit =
+                                    fit_ellipsis(err, 10.0 * s, FontKind::Regular, card_w - in_pad * 2.0);
+                                draw_text(
+                                    pm,
+                                    &err_fit,
+                                    field_x,
+                                    btn_row_y - 2.0 * s,
+                                    10.0 * s,
+                                    FontKind::Regular,
+                                    err_col,
+                                );
+                                btn_row_y += 18.0 * s;
+                            }
+
+                            // Action buttons: Cancel & Connect
+                            let btn_h = 26.0 * s;
+                            let conn_lbl = if is_connecting {
+                                "Connecting…"
+                            } else {
+                                "Connect"
+                            };
+                            let (cw, ch) = measure(conn_lbl, 11.0 * s, FontKind::Bold);
+                            let conn_w = (cw + 22.0 * s).max(74.0 * s);
+                            let conn_x = cx + card_w - in_pad - conn_w;
+                            if let Some(cp) = rounded_rect(conn_x, btn_row_y, conn_w, btn_h, 7.0 * s)
+                            {
+                                fill_path(pm, &cp, self.palette.accent);
+                            }
+                            draw_text(
+                                pm,
+                                conn_lbl,
+                                conn_x + (conn_w - cw) * 0.5,
+                                btn_row_y + (btn_h - ch) * 0.5,
+                                11.0 * s,
+                                FontKind::Bold,
+                                Color::from_rgba8(255, 255, 255, 255),
+                            );
+                            if !is_connecting {
+                                self.push_hit(
+                                    conn_x,
+                                    btn_row_y,
+                                    conn_x + conn_w,
+                                    btn_row_y + btn_h,
+                                    7.0 * s,
+                                    true,
+                                    HitAction::SubmitWifiPassword,
+                                );
+                            }
+
+                            let canc_lbl = "Cancel";
+                            let (caw, cah) = measure(canc_lbl, 11.0 * s, FontKind::Regular);
+                            let canc_w = (caw + 18.0 * s).max(58.0 * s);
+                            let canc_x = conn_x - 6.0 * s - canc_w;
+                            if let Some(cap) = rounded_rect(canc_x, btn_row_y, canc_w, btn_h, 7.0 * s)
+                            {
+                                fill_path(pm, &cap, self.inactive_badge_bg());
+                            }
+                            draw_text(
+                                pm,
+                                canc_lbl,
+                                canc_x + (canc_w - caw) * 0.5,
+                                btn_row_y + (btn_h - cah) * 0.5,
+                                11.0 * s,
+                                FontKind::Regular,
+                                self.palette.text,
+                            );
+                            self.push_hit(
+                                canc_x,
+                                btn_row_y,
+                                canc_x + canc_w,
+                                btn_row_y + btn_h,
+                                7.0 * s,
+                                true,
+                                HitAction::CancelWifiPassword,
+                            );
+
+                            y += card_h;
+                        }
+                    }
                 }
             }
         }
@@ -1421,7 +1892,14 @@ impl FlyoutState {
                     CcIcon::Bluetooth,
                     icon_col,
                 );
-                let status = if dev.connected {
+                let is_busy = snap.bt_busy_addr == Some(dev.address);
+                let status = if is_busy {
+                    if snap.bt_busy_connecting {
+                        "Connecting…".to_string()
+                    } else {
+                        "Disconnecting…".to_string()
+                    }
+                } else if dev.connected {
                     if let Some(pct) = dev.battery_pct {
                         format!("Connected · {pct}%")
                     } else {
@@ -1453,7 +1931,9 @@ impl FlyoutState {
                     y + 11.0 * s,
                     10.5 * s,
                     FontKind::Regular,
-                    if dev.connected {
+                    if is_busy {
+                        self.palette.accent
+                    } else if dev.connected {
                         Color::from_rgba8(52, 199, 89, 255)
                     } else {
                         self.palette.text_dim
@@ -1466,7 +1946,11 @@ impl FlyoutState {
                     y + row_h,
                     7.0 * s,
                     true,
-                    HitAction::OpenUri("ms-settings:bluetooth"),
+                    HitAction::ToggleBtDevice {
+                        address: dev.address,
+                        name: dev.name.clone(),
+                        connected: dev.connected,
+                    },
                 );
                 y += row_h;
             }
@@ -1481,7 +1965,21 @@ impl FlyoutState {
         let iw = wf - pad * 2.0;
         let mut y = pad;
 
-        draw_text(pm, "Sound", pad, y + 2.0 * s, 14.0 * s, FontKind::Bold, self.palette.text);
+        let mut hx = pad;
+        if self.from_cc {
+            draw_chevron(pm, hx + 8.0 * s, y + 12.0 * s, s, true, self.palette.text);
+            self.push_hit(
+                hx,
+                y,
+                hx + 22.0 * s,
+                y + 24.0 * s,
+                6.0 * s,
+                true,
+                HitAction::BackToControlCenter,
+            );
+            hx += 24.0 * s;
+        }
+        draw_text(pm, "Sound", hx, y + 2.0 * s, 14.0 * s, FontKind::Bold, self.palette.text);
         let pct_str = if snap.muted {
             "Muted".to_string()
         } else {
@@ -1551,40 +2049,128 @@ impl FlyoutState {
         );
 
         y += 62.0 * s;
-        self.draw_subcard(pm, pad, y, iw, 74.0 * s);
         draw_text(
             pm,
-            "Output Device",
-            pad + 12.0 * s,
-            y + 8.0 * s,
-            10.5 * s,
+            "Output",
+            pad,
+            y,
+            11.0 * s,
             FontKind::Regular,
             self.palette.text_dim,
         );
-        let dev_fit = fit_ellipsis(&snap.audio_device, 12.0 * s, FontKind::Bold, iw - 24.0 * s);
-        draw_text(
-            pm,
-            &dev_fit,
-            pad + 12.0 * s,
-            y + 24.0 * s,
-            12.0 * s,
-            FontKind::Bold,
-            self.palette.text,
-        );
+        y += 18.0 * s;
 
+        if snap.audio_devices.is_empty() {
+            let row_h = 32.0 * s;
+            if let Some(c) = circle(pad + 14.0 * s, y + row_h * 0.5, 10.5 * s) {
+                fill_path(pm, &c, self.palette.accent);
+            }
+            draw_speaker_icon(
+                pm,
+                pad + 7.5 * s,
+                y + row_h * 0.5,
+                s * 0.72,
+                false,
+                0.8,
+                Color::from_rgba8(255, 255, 255, 255),
+            );
+            let dev_fit = fit_ellipsis(&snap.audio_device, 12.0 * s, FontKind::Bold, iw - 40.0 * s);
+            draw_text(
+                pm,
+                &dev_fit,
+                pad + 32.0 * s,
+                y + 8.0 * s,
+                12.0 * s,
+                FontKind::Bold,
+                self.palette.text,
+            );
+            y += row_h;
+        } else {
+            let max_off = snap.audio_devices.len().saturating_sub(5);
+            if self.scroll_offset > max_off {
+                self.scroll_offset = max_off;
+            }
+            for dev in snap.audio_devices.iter().skip(self.scroll_offset).take(5) {
+                let row_h = 32.0 * s;
+                let badge_bg = if dev.is_default {
+                    self.palette.accent
+                } else {
+                    self.inactive_badge_bg()
+                };
+                let icon_col = if dev.is_default {
+                    Color::from_rgba8(255, 255, 255, 255)
+                } else {
+                    self.palette.text
+                };
+                if let Some(c) = circle(pad + 14.0 * s, y + row_h * 0.5, 10.5 * s) {
+                    fill_path(pm, &c, badge_bg);
+                }
+                draw_speaker_icon(
+                    pm,
+                    pad + 7.5 * s,
+                    y + row_h * 0.5,
+                    s * 0.72,
+                    false,
+                    0.8,
+                    icon_col,
+                );
+                let check_reserve = if dev.is_default { 22.0 * s } else { 6.0 * s };
+                let dev_fit = fit_ellipsis(
+                    &dev.name,
+                    11.5 * s,
+                    if dev.is_default {
+                        FontKind::Bold
+                    } else {
+                        FontKind::Regular
+                    },
+                    iw - 36.0 * s - check_reserve,
+                );
+                let (_, dh) = measure(&dev_fit, 11.5 * s, FontKind::Regular);
+                draw_text(
+                    pm,
+                    &dev_fit,
+                    pad + 32.0 * s,
+                    y + (row_h - dh) * 0.5,
+                    11.5 * s,
+                    if dev.is_default {
+                        FontKind::Bold
+                    } else {
+                        FontKind::Regular
+                    },
+                    self.palette.text,
+                );
+                if dev.is_default {
+                    draw_check_icon(pm, wf - pad - 12.0 * s, y + row_h * 0.5, s, self.palette.accent);
+                }
+                self.push_hit(
+                    pad,
+                    y,
+                    wf - pad,
+                    y + row_h,
+                    7.0 * s,
+                    true,
+                    HitAction::SetAudioDevice(dev.id.clone()),
+                );
+                y += row_h;
+            }
+        }
+
+        y += 8.0 * s;
+        self.draw_subcard(pm, pad, y, iw, 44.0 * s);
         let btn_sz = 22.0 * s;
         let btn_gap = 6.0 * s;
-        let by = y + 54.0 * s;
+        let by = y + 22.0 * s;
         let media_lbl = if snap.media_available && !snap.media_title.is_empty() {
             fit_ellipsis(&snap.media_title, 11.0 * s, FontKind::Regular, iw - 108.0 * s)
         } else {
             "Media Controls".to_string()
         };
+        let (_, mlh) = measure(&media_lbl, 11.0 * s, FontKind::Regular);
         draw_text(
             pm,
             &media_lbl,
             pad + 12.0 * s,
-            by - 7.0 * s,
+            by - mlh * 0.5,
             11.0 * s,
             FontKind::Regular,
             self.palette.text_dim,
@@ -1925,9 +2511,27 @@ impl FlyoutState {
         let val_color = match tone {
             TelemetryTone::Default => self.palette.text,
             TelemetryTone::Dim => self.palette.text_dim,
-            TelemetryTone::Good => Color::from_rgba8(34, 152, 66, 255),
-            TelemetryTone::Warn => Color::from_rgba8(210, 126, 0, 255),
-            TelemetryTone::Bad => Color::from_rgba8(218, 52, 44, 255),
+            TelemetryTone::Good => {
+                if self.palette.is_dark {
+                    Color::from_rgba8(48, 209, 88, 255)
+                } else {
+                    Color::from_rgba8(34, 152, 66, 255)
+                }
+            }
+            TelemetryTone::Warn => {
+                if self.palette.is_dark {
+                    Color::from_rgba8(255, 179, 64, 255)
+                } else {
+                    Color::from_rgba8(210, 126, 0, 255)
+                }
+            }
+            TelemetryTone::Bad => {
+                if self.palette.is_dark {
+                    Color::from_rgba8(255, 69, 58, 255)
+                } else {
+                    Color::from_rgba8(218, 52, 44, 255)
+                }
+            }
         };
         let (vw, _) = measure(value, font, FontKind::Bold);
         draw_text(pm, value, rx - vw, y, font, FontKind::Bold, val_color);
@@ -2306,6 +2910,65 @@ impl FlyoutState {
 
 fn visible_wifi_rows(snap: &SystemSnapshot) -> usize {
     snap.wifi_networks.iter().filter(|n| !n.connected).count()
+}
+
+fn compute_wifi_flyout_height_dip(
+    snap: &SystemSnapshot,
+    prompt_visible: bool,
+    prompt_has_error: bool,
+) -> f32 {
+    if !snap.wifi_on {
+        return 148.0;
+    }
+    let rows = visible_wifi_rows(snap).min(7).max(1) as f32;
+    let conn_extra = if snap.wifi_ssid.is_some() { 58.0 } else { 0.0 };
+    let prompt_extra = if prompt_visible {
+        if prompt_has_error { 104.0 } else { 86.0 }
+    } else {
+        0.0
+    };
+    118.0 + conn_extra + rows * 34.0 + prompt_extra
+}
+
+fn compute_volume_flyout_height_dip(device_count: usize) -> f32 {
+    let visible_devs = device_count.clamp(1, 5) as f32;
+    // Header (44) + slider card (62) + "Output" label (18) + device rows + gap (8) + media card (44) + footer (34)
+    210.0 + visible_devs * 32.0
+}
+
+fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let res = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 1024 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hglobal);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn draw_check_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 4.2 * s, cy + 0.2 * s);
+    pb.line_to(cx - 1.2 * s, cy + 3.4 * s);
+    pb.line_to(cx + 4.4 * s, cy - 3.2 * s);
+    if let Some(p) = pb.finish() {
+        stroke_path_round(pm, &p, color, 1.8 * s);
+    }
 }
 
 /// Smoothly adapts predominantly monochrome tray icons to remain legible on light or dark flyout surfaces.
@@ -2979,9 +3642,90 @@ fn dispatch_action(action: HitAction) {
             sysctrl::connect_wifi(ssid);
             on_sysctrl_updated();
         }
+        HitAction::PromptWifiPassword { ssid, auth, cipher } => {
+            sysctrl::clear_wifi_error();
+            let hwnd_opt = FLYOUT.with(|f| {
+                let Ok(mut g) = f.try_borrow_mut() else {
+                    return None;
+                };
+                let s = g.as_mut()?;
+                if s.wifi_prompt.as_ref().is_some_and(|p| p.ssid == ssid) {
+                    s.wifi_prompt = None;
+                    s.render();
+                    return Some((s.win.hwnd, false));
+                }
+                s.wifi_prompt = Some(WifiPasswordPrompt {
+                    ssid,
+                    auth,
+                    cipher,
+                    input: TextInputState::new(),
+                    show_password: false,
+                    caret_on: true,
+                    local_error: None,
+                });
+                s.render();
+                Some((s.win.hwnd, true))
+            });
+            if let Some((hwnd, start_caret)) = hwnd_opt {
+                unsafe {
+                    if start_caret {
+                        let _ = SetTimer(hwnd, TIMER_FLYOUT_CARET, 530, None);
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_FLYOUT_CARET);
+                    }
+                }
+            }
+        }
+        HitAction::ToggleWifiPasswordMask => {
+            FLYOUT.with(|f| {
+                if let Ok(mut g) = f.try_borrow_mut() {
+                    if let Some(s) = g.as_mut() {
+                        if let Some(p) = s.wifi_prompt.as_mut() {
+                            p.show_password = !p.show_password;
+                            p.caret_on = true;
+                        }
+                        s.render();
+                    }
+                }
+            });
+        }
+        HitAction::CancelWifiPassword => {
+            cancel_wifi_prompt();
+        }
+        HitAction::SubmitWifiPassword => {
+            submit_wifi_password();
+        }
+        HitAction::WifiPasswordField => {
+            FLYOUT.with(|f| {
+                if let Ok(mut g) = f.try_borrow_mut() {
+                    if let Some(s) = g.as_mut() {
+                        if let Some(p) = s.wifi_prompt.as_mut() {
+                            p.caret_on = true;
+                        }
+                        s.render();
+                    }
+                }
+            });
+        }
         HitAction::DisconnectWifi => {
             sysctrl::disconnect_wifi();
             on_sysctrl_updated();
+        }
+        HitAction::SetAudioDevice(id) => {
+            sysctrl::set_default_audio_device(&id);
+            on_sysctrl_updated();
+            menubar::on_sysctrl_updated();
+        }
+        HitAction::ToggleBtDevice {
+            address,
+            name,
+            connected,
+        } => {
+            let snap = sysctrl::snapshot();
+            if snap.bt_busy_addr != Some(address) {
+                sysctrl::toggle_bt_device(address, name, connected);
+                on_sysctrl_updated();
+            }
         }
         HitAction::PrevMonth => {
             FLYOUT.with(|f| {
@@ -3039,6 +3783,46 @@ fn dispatch_action(action: HitAction) {
     }
 }
 
+fn cancel_wifi_prompt() {
+    sysctrl::clear_wifi_error();
+    let hwnd_opt = FLYOUT.with(|f| {
+        let Ok(mut g) = f.try_borrow_mut() else {
+            return None;
+        };
+        let s = g.as_mut()?;
+        s.wifi_prompt = None;
+        s.render();
+        Some(s.win.hwnd)
+    });
+    if let Some(hwnd) = hwnd_opt {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_FLYOUT_CARET);
+        }
+    }
+}
+
+fn submit_wifi_password() {
+    let payload = FLYOUT.with(|f| {
+        let Ok(mut g) = f.try_borrow_mut() else {
+            return None;
+        };
+        let s = g.as_mut()?;
+        let p = s.wifi_prompt.as_mut()?;
+        if let Err(msg) = sysctrl::validate_wifi_passphrase(&p.input.text) {
+            p.local_error = Some(msg.to_string());
+            p.caret_on = true;
+            s.render();
+            return None;
+        }
+        p.local_error = None;
+        Some((p.ssid.clone(), p.input.text.clone(), p.auth, p.cipher))
+    });
+    if let Some((ssid, password, auth, cipher)) = payload {
+        sysctrl::connect_wifi_with_password(ssid, password, auth, cipher);
+        on_sysctrl_updated();
+    }
+}
+
 unsafe extern "system" fn flyout_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -3053,19 +3837,147 @@ unsafe extern "system" fn flyout_wndproc(
             }
             LRESULT(0)
         }
+        WM_CHAR => {
+            let has_prompt = FLYOUT.with(|f| {
+                f.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.visible_kind == Some(FlyoutKind::Wifi) && s.wifi_prompt.is_some())
+            });
+            if !has_prompt {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                FLYOUT.with(|f| {
+                    if let Ok(mut g) = f.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            if let Some(p) = s.wifi_prompt.as_mut() {
+                                if ch == '\x08' {
+                                    p.input.backspace();
+                                    p.local_error = None;
+                                    p.caret_on = true;
+                                } else if ch == '\x7f' {
+                                    p.input.delete_prev_word();
+                                    p.local_error = None;
+                                    p.caret_on = true;
+                                } else if !ch.is_control() {
+                                    p.input.insert_char(ch);
+                                    p.local_error = None;
+                                    p.caret_on = true;
+                                }
+                                s.render();
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let has_prompt = FLYOUT.with(|f| {
+                f.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.visible_kind == Some(FlyoutKind::Wifi) && s.wifi_prompt.is_some())
+            });
+            if has_prompt {
+                if vk == VK_ESCAPE.0 {
+                    cancel_wifi_prompt();
+                    return LRESULT(0);
+                } else if vk == VK_RETURN.0 {
+                    submit_wifi_password();
+                    return LRESULT(0);
+                } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_HOME.0 || vk == VK_END.0 || vk == VK_DELETE.0 {
+                    FLYOUT.with(|f| {
+                        if let Ok(mut g) = f.try_borrow_mut() {
+                            if let Some(s) = g.as_mut() {
+                                if let Some(p) = s.wifi_prompt.as_mut() {
+                                    if vk == VK_LEFT.0 {
+                                        p.input.move_left();
+                                    } else if vk == VK_RIGHT.0 {
+                                        p.input.move_right();
+                                    } else if vk == VK_HOME.0 {
+                                        p.input.move_home();
+                                    } else if vk == VK_END.0 {
+                                        p.input.move_end();
+                                    } else if vk == VK_DELETE.0 {
+                                        p.input.delete();
+                                        p.local_error = None;
+                                    }
+                                    p.caret_on = true;
+                                    s.render();
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                } else if ctrl && vk == b'V' as u16 {
+                    if let Some(pasted) = read_clipboard_text() {
+                        FLYOUT.with(|f| {
+                            if let Ok(mut g) = f.try_borrow_mut() {
+                                if let Some(s) = g.as_mut() {
+                                    if let Some(p) = s.wifi_prompt.as_mut() {
+                                        p.input.insert_str(&pasted);
+                                        p.local_error = None;
+                                        p.caret_on = true;
+                                        s.render();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    return LRESULT(0);
+                }
+            }
+            if vk == VK_ESCAPE.0 {
                 hide();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_FLYOUT_TICK {
-                let kind = FLYOUT.with(|f| f.borrow().as_ref().and_then(|s| s.visible_kind));
+            if wparam.0 == TIMER_FLYOUT_CARET {
+                FLYOUT.with(|f| {
+                    if let Ok(mut g) = f.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            if let Some(p) = s.wifi_prompt.as_mut() {
+                                p.caret_on = !p.caret_on;
+                                s.render();
+                            }
+                        }
+                    }
+                });
+            } else if wparam.0 == TIMER_FLYOUT_TICK {
+                let (kind, bt_should_refresh) = FLYOUT.with(|f| {
+                    let Ok(mut g) = f.try_borrow_mut() else {
+                        return (None, false);
+                    };
+                    let Some(s) = g.as_mut() else {
+                        return (None, false);
+                    };
+                    let should = if s.visible_kind == Some(FlyoutKind::Bluetooth) {
+                        s.bt_refresh_ticks = s.bt_refresh_ticks.wrapping_add(1);
+                        let busy = sysctrl::snapshot().bt_busy_addr.is_some();
+                        busy || s.bt_refresh_ticks % 3 == 0
+                    } else {
+                        false
+                    };
+                    (s.visible_kind, should)
+                });
                 match kind {
                     Some(FlyoutKind::ControlCenter) => sysctrl::request_refresh_all(),
                     Some(FlyoutKind::Wifi) => sysctrl::request_wifi_refresh(false),
+                    Some(FlyoutKind::Bluetooth) => {
+                        if bt_should_refresh {
+                            sysctrl::request_bt_refresh();
+                        } else {
+                            on_sysctrl_updated();
+                        }
+                    }
+                    Some(FlyoutKind::Volume) => {
+                        sysctrl::request_audio_refresh();
+                        on_sysctrl_updated();
+                    }
                     Some(FlyoutKind::Battery) => sysctrl::request_battery_refresh(),
                     Some(FlyoutKind::AppTray) => {
                         if systray::prune_dead() {
@@ -3073,7 +3985,6 @@ unsafe extern "system" fn flyout_wndproc(
                         }
                     }
                     Some(FlyoutKind::Calendar) => on_sysctrl_updated(),
-                    Some(_) => on_sysctrl_updated(),
                     None => {}
                 }
             }
@@ -3277,7 +4188,12 @@ unsafe extern "system" fn flyout_wndproc(
                     if let Some(s) = g.as_mut() {
                         if matches!(
                             s.visible_kind,
-                            Some(FlyoutKind::Wifi | FlyoutKind::Bluetooth | FlyoutKind::AppTray)
+                            Some(
+                                FlyoutKind::Wifi
+                                    | FlyoutKind::Bluetooth
+                                    | FlyoutKind::Volume
+                                    | FlyoutKind::AppTray
+                            )
                         ) {
                             if delta < 0 {
                                 s.scroll_offset = s.scroll_offset.saturating_add(1);
@@ -3610,5 +4526,58 @@ mod tests {
         // 4 rows: Cycle Count, Battery Status, Power Rate, Power Adapter
         assert_eq!(l_det.telemetry_rows.len(), 4);
         assert!(l_det.total_height_dip > l_base.total_height_dip);
+    }
+
+    #[test]
+    fn text_input_state_editing_masking_and_limits() {
+        let mut inp = TextInputState::new();
+        inp.insert_str("hi\nworld");
+        assert_eq!(inp.text, "hiworld");
+        assert_eq!(inp.cursor, 7);
+
+        inp.move_left();
+        inp.move_left();
+        inp.insert_char('!');
+        assert_eq!(inp.text, "hiwor!ld");
+        assert_eq!(inp.display_text(true), "••••••••");
+        assert_eq!(inp.prefix_before_cursor(false), "hiwor!");
+        assert_eq!(inp.prefix_before_cursor(true), "••••••");
+
+        inp.backspace();
+        assert_eq!(inp.text, "hiworld");
+        inp.delete();
+        assert_eq!(inp.text, "hiword");
+
+        inp.move_home();
+        inp.delete();
+        assert_eq!(inp.text, "iword");
+
+        inp.move_end();
+        inp.insert_str(" ok");
+        inp.delete_prev_word();
+        assert_eq!(inp.text, "iword ");
+
+        let mut capped = TextInputState::new();
+        capped.insert_str(&"x".repeat(80));
+        assert_eq!(capped.char_count(), WIFI_PASSWORD_MAX_CHARS);
+        assert_eq!(capped.cursor, WIFI_PASSWORD_MAX_CHARS);
+    }
+
+    #[test]
+    fn flyout_height_helpers_scale_with_prompt_and_devices() {
+        let mut snap = SystemSnapshot::default();
+        snap.wifi_on = false;
+        assert_eq!(compute_wifi_flyout_height_dip(&snap, false, false), 148.0);
+
+        snap.wifi_on = true;
+        let base_h = compute_wifi_flyout_height_dip(&snap, false, false);
+        let prompt_h = compute_wifi_flyout_height_dip(&snap, true, false);
+        let err_h = compute_wifi_flyout_height_dip(&snap, true, true);
+        assert!(prompt_h > base_h);
+        assert!(err_h > prompt_h);
+
+        assert_eq!(compute_volume_flyout_height_dip(0), 210.0 + 32.0);
+        assert_eq!(compute_volume_flyout_height_dip(3), 210.0 + 96.0);
+        assert_eq!(compute_volume_flyout_height_dip(9), 210.0 + 160.0);
     }
 }

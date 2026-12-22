@@ -5,6 +5,7 @@ use crate::gfx::layered::{primary_monitor_info, LayeredWindow};
 use crate::gfx::shapes::{fill_path, rounded_rect, stroke_path};
 use crate::gfx::text::{draw_text, fit_ellipsis, measure, FontKind};
 use crate::hooks;
+use crate::theme::{self, Palette};
 use crate::tracker::{self, AppGroup};
 use std::cell::RefCell;
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -22,6 +23,8 @@ const TIMER_DEMO_HIDE: usize = 22;
 
 struct SwitcherState {
     win: LayeredWindow,
+    cfg: Config,
+    palette: Palette,
     active: bool,
     visible: bool,
     apps: Vec<AppGroup>,
@@ -37,7 +40,7 @@ thread_local! {
     static SWITCHER: RefCell<Option<SwitcherState>> = const { RefCell::new(None) };
 }
 
-pub fn init(_cfg: &Config) -> Result<(), String> {
+pub fn init(cfg: &Config) -> Result<(), String> {
     let win = LayeredWindow::create(
         w!("CanopySwitcher"),
         w!("Canopy Switcher"),
@@ -45,9 +48,12 @@ pub fn init(_cfg: &Config) -> Result<(), String> {
         Some(switcher_wndproc),
     )?;
     let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
+    let palette = theme::current_palette(&cfg.theme);
     SWITCHER.with(|s| {
         *s.borrow_mut() = Some(SwitcherState {
             win,
+            cfg: cfg.clone(),
+            palette,
             active: false,
             visible: false,
             apps: Vec::new(),
@@ -227,6 +233,20 @@ pub fn quit_selected() {
     }
 }
 
+pub fn on_theme_changed(cfg: &Config) {
+    SWITCHER.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.cfg = cfg.clone();
+                st.palette = theme::current_palette(&cfg.theme);
+                if st.visible {
+                    st.render_and_present();
+                }
+            }
+        }
+    });
+}
+
 pub fn on_windows_changed() {
     SWITCHER.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
@@ -335,9 +355,25 @@ impl SwitcherState {
         let wf = win_w as f32;
         let hf = win_h as f32;
 
+        let (panel_bg, panel_border, hl_fill, hl_border) = if self.palette.is_dark {
+            (
+                Color::from_rgba8(28, 28, 32, 232),
+                Color::from_rgba8(255, 255, 255, 38),
+                Color::from_rgba8(255, 255, 255, 38),
+                Color::from_rgba8(255, 255, 255, 64),
+            )
+        } else {
+            (
+                Color::from_rgba8(246, 247, 250, 240),
+                Color::from_rgba8(0, 0, 0, 28),
+                Color::from_rgba8(0, 0, 0, 20),
+                Color::from_rgba8(0, 0, 0, 38),
+            )
+        };
+
         if let Some(bg) = rounded_rect(1.0, 1.0, wf - 2.0, hf - 2.0, 18.0 * scale) {
-            fill_path(&mut pm, &bg, Color::from_rgba8(28, 28, 30, 226));
-            stroke_path(&mut pm, &bg, Color::from_rgba8(255, 255, 255, 38), 1.0 * scale);
+            fill_path(&mut pm, &bg, panel_bg);
+            stroke_path(&mut pm, &bg, panel_border, 1.0 * scale);
         }
 
         // Window start index if more than max_show apps
@@ -361,8 +397,8 @@ impl SwitcherState {
                     icon_sz + hl_pad * 2.0,
                     12.0 * scale,
                 ) {
-                    fill_path(&mut pm, &hl, Color::from_rgba8(255, 255, 255, 38));
-                    stroke_path(&mut pm, &hl, Color::from_rgba8(255, 255, 255, 64), 1.0 * scale);
+                    fill_path(&mut pm, &hl, hl_fill);
+                    stroke_path(&mut pm, &hl, hl_border, 1.0 * scale);
                 }
             }
 
@@ -401,7 +437,7 @@ impl SwitcherState {
                 pad_top + icon_sz + 14.0 * scale,
                 font_px,
                 FontKind::Bold,
-                Color::from_rgba8(255, 255, 255, 245),
+                self.palette.text,
             );
         }
 
