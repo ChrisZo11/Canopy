@@ -168,12 +168,20 @@ pub fn show_demo() {
 }
 
 pub fn hide() {
-    let hwnd = SPOTLIGHT.with(|sp| sp.borrow().as_ref().map(|s| s.win.hwnd));
+    let hwnd = SPOTLIGHT.with(|sp| {
+        let Ok(mut guard) = sp.try_borrow_mut() else {
+            return None;
+        };
+        let s = guard.as_mut()?;
+        s.win.release_surface();
+        Some(s.win.hwnd)
+    });
     if let Some(h) = hwnd {
         unsafe {
             let _ = KillTimer(h, TIMER_CARET);
             let _ = ShowWindow(h, SW_HIDE);
         }
+        crate::trim_working_set();
     }
 }
 

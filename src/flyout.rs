@@ -442,6 +442,7 @@ pub fn hide() {
         s.hovered_idx = None;
         s.dragging = None;
         s.wifi_prompt = None;
+        s.win.release_surface();
         Some((s.win.hwnd, was_visible))
     });
     if let Some((hwnd, was_visible)) = info {
@@ -452,6 +453,7 @@ pub fn hide() {
         }
         if was_visible {
             menubar::set_active_flyout(None);
+            crate::trim_working_set();
         }
     }
 }

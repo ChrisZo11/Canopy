@@ -29,7 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 const TIMER_AUTOHIDE_POLL: usize = 51;
+const TIMER_HOVER_GAP: usize = 52;
 const AUTOHIDE_POLL_MS: u32 = 60;
+const HOVER_GAP_POLL_MS: u32 = 30;
 const AUTOHIDE_HIDE_DELAY_MS: u64 = 320;
 
 use windows::Win32::UI::Shell::{
@@ -138,6 +140,8 @@ struct DockState {
     auto_hide_leave_since_ms: Option<u64>,
     context_menu_open: bool,
     mb_pressed_item_id: Option<String>,
+    pixmap: Option<Pixmap>,
+    last_frame: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -169,6 +173,15 @@ fn finish_cancel_interaction(outcome: CancelOutcome, release_capture: bool, wake
         unsafe {
             let _ = ShowWindow(gh, SW_HIDE);
         }
+        DOCK.with(|d| {
+            if let Ok(mut guard) = d.try_borrow_mut() {
+                if let Some(s) = guard.as_mut() {
+                    if let Some(g) = s.ghost.as_mut() {
+                        g.release_surface();
+                    }
+                }
+            }
+        });
     }
     if release_capture && outcome.release_capture {
         unsafe {
@@ -241,6 +254,8 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         auto_hide_leave_since_ms: None,
         context_menu_open: false,
         mb_pressed_item_id: None,
+        pixmap: None,
+        last_frame: None,
     };
 
     let _ = state.relayout(None);
@@ -283,6 +298,7 @@ pub fn destroy() {
     if let Some((h, was_reg)) = info {
         unsafe {
             let _ = KillTimer(h, TIMER_AUTOHIDE_POLL);
+            let _ = KillTimer(h, TIMER_HOVER_GAP);
         }
         if was_reg {
             taskbar::unregister_appbar(h);
@@ -458,9 +474,10 @@ pub fn apply_config(cfg: &Config) {
 }
 
 pub fn on_frame() -> bool {
-    let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
     let mut outcome = CancelOutcome::default();
     let mut hide_hwnd: Option<HWND> = None;
+    let mut kill_hover_gap: Option<HWND> = None;
+    let now = std::time::Instant::now();
 
     let keep = DOCK.with(|d| {
         let Ok(mut guard) = d.try_borrow_mut() else {
@@ -470,12 +487,40 @@ pub fn on_frame() -> bool {
             return false;
         };
         if s.items.is_empty() {
+            s.last_frame = None;
             return false;
         }
-        if esc_down {
+        if (s.drag.is_some() || s.pressed.is_some())
+            && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
+        {
             outcome = s.cancel_drag_state();
         }
-        let still_animating = s.step_animation();
+        if s.mouse_inside && !s.tracking_leave && s.drag.is_none() {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let lx = (pt.x - s.win_x) as f32;
+                let ly = (pt.y - s.win_y) as f32;
+                if s.in_hover_envelope(lx, ly) {
+                    if (lx - s.mouse_x).abs() > 0.5 || (ly - s.mouse_y).abs() > 0.5 {
+                        s.mouse_x = lx;
+                        s.mouse_y = ly;
+                        s.needs_render = true;
+                    }
+                } else {
+                    s.mouse_inside = false;
+                    s.hovered_idx = None;
+                    s.needs_render = true;
+                    s.update_targets();
+                    kill_hover_gap = Some(s.win.hwnd);
+                }
+            }
+        }
+        let dt = s
+            .last_frame
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        s.last_frame = Some(now);
+        let still_animating = s.step_animation(dt);
         let drag_active = s.drag.is_some();
         if still_animating || s.needs_render || drag_active {
             s.render();
@@ -489,11 +534,23 @@ pub fn on_frame() -> bool {
             && !s.auto_hide_window_hidden
         {
             s.auto_hide_window_hidden = true;
+            s.pixmap = None;
+            s.win.release_surface();
             hide_hwnd = Some(s.win.hwnd);
         }
-        still_animating || drag_active
+        let keep = still_animating || drag_active;
+        if !keep {
+            s.last_frame = None;
+            s.pixmap = None;
+        }
+        keep
     });
 
+    if let Some(hwnd) = kill_hover_gap {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_HOVER_GAP);
+        }
+    }
     if let Some(hwnd) = hide_hwnd {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -800,7 +857,10 @@ impl DockState {
 
         let mag = self.cfg.dock.magnify.max(1.0);
         let base_w = self.base_content_width().max(64.0 * scale);
-        let win_w = (base_w * mag + 240.0 * scale).ceil() as i32;
+        let (icon, gap, _, _, _, div_w, _) = self.base_metrics();
+        let max_mag_items = (self.items.len() as f32).min(4.5);
+        let mag_extra_w = max_mag_items * icon * (mag - 1.0);
+        let win_w = (base_w + mag_extra_w + div_w + gap + 240.0 * scale).ceil() as i32;
         let win_w = win_w.min(mon_w);
         let win_h = ((self.cfg.dock.icon_size as f32 * mag + 80.0) * scale).ceil() as i32;
 
@@ -863,13 +923,29 @@ impl DockState {
                 .any(|it| item_needs_animation(it.cur_scale, it.target_scale, it.offset_x))
     }
 
-    fn step_animation(&mut self) -> bool {
+    fn in_hover_envelope(&self, lx: f32, ly: f32) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let layout = self.compute_slot_layout();
+        let min_y = layout
+            .slots
+            .iter()
+            .filter_map(|s| s.map(|[_, iy, _]| iy))
+            .fold(layout.bg_y, f32::min);
+        lx >= layout.bg_x
+            && lx <= layout.bg_x + layout.bg_w
+            && ly >= min_y
+            && ly <= layout.bg_y + layout.bg_h
+    }
+
+    fn step_animation(&mut self, dt: f32) -> bool {
         self.update_targets();
         let mut moving = false;
         let (ah_moving, ah_snapped) = ease_toward(
             &mut self.auto_hide_progress,
             self.auto_hide_target,
-            0.24,
+            exp_ease_rate(0.24, dt),
             0.002,
         );
         if ah_moving {
@@ -880,7 +956,7 @@ impl DockState {
         }
         for item in &mut self.items {
             let (item_moving, snapped) =
-                step_item_motion(&mut item.cur_scale, item.target_scale, &mut item.offset_x);
+                step_item_motion(&mut item.cur_scale, item.target_scale, &mut item.offset_x, dt);
             if item_moving {
                 moving = true;
             }
@@ -891,7 +967,7 @@ impl DockState {
         if let Some(drag) = &mut self.drag {
             let target_gap = if drag.insert_slot.is_some() { 1.0 } else { 0.0 };
             let (gap_moving, gap_snapped) =
-                ease_toward(&mut drag.gap_factor, target_gap, 0.28, 0.002);
+                ease_toward(&mut drag.gap_factor, target_gap, exp_ease_rate(0.28, dt), 0.002);
             moving |= gap_moving;
             self.needs_render |= gap_snapped;
         }
@@ -1056,17 +1132,26 @@ impl DockState {
     fn render(&mut self) {
         let w = self.win_w.max(1) as u32;
         let h = self.win_h.max(1) as u32;
-        let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return;
+        let mut pixmap = match self.pixmap.take() {
+            Some(mut pm) if pm.width() == w && pm.height() == h => {
+                pm.data_mut().fill(0);
+                pm
+            }
+            _ => match Pixmap::new(w, h) {
+                Some(pm) => pm,
+                None => return,
+            },
         };
 
         if self.items.is_empty() {
             self.win.present(self.win_x, self.win_y, &pixmap);
+            self.pixmap = Some(pixmap);
             self.needs_render = false;
             return;
         }
 
         let (icon, _, _, pad_top, pad_bottom, _, _) = self.base_metrics();
+        let base_px = icon.round().max(1.0) as u32;
         let ww = self.win_w as f32;
         let layout = self.compute_slot_layout();
         let radius = (layout.bg_h * 0.31).clamp(20.0 * self.scale, 28.0 * self.scale);
@@ -1124,25 +1209,36 @@ impl DockState {
                 hovered_rect = [ix, iy, sz, sz];
             }
 
-            let icon_pm = match &self.items[i].custom_icon {
-                Some(custom) => icons::get_custom_icon(
+            let full_pm = match &self.items[i].custom_icon {
+                Some(custom) => icons::get_custom_icon_rc(
                     custom,
                     &self.items[i].icon_path,
                     &self.items[i].label,
                 ),
-                None => icons::get_icon(&self.items[i].icon_path, &self.items[i].label),
+                None => icons::get_icon_rc(&self.items[i].icon_path, &self.items[i].label),
+            };
+            let icon_pm = if (self.items[i].cur_scale - 1.0).abs() < 0.002 {
+                match &self.items[i].custom_icon {
+                    Some(custom) => {
+                        let key = format!("custom:{custom}");
+                        icons::get_scaled_icon_rc(&key, &full_pm, base_px)
+                    }
+                    None => icons::get_scaled_icon_rc(&self.items[i].icon_path, &full_pm, base_px),
+                }
+            } else {
+                full_pm
             };
             let sx = sz / icon_pm.width() as f32;
             let sy = sz / icon_pm.height() as f32;
             let paint = PixmapPaint {
                 opacity: 1.0,
                 blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Bicubic,
+                quality: FilterQuality::Bilinear,
             };
             pixmap.draw_pixmap(
                 0,
                 0,
-                icon_pm.as_ref(),
+                (*icon_pm).as_ref(),
                 &paint,
                 Transform::from_scale(sx, sy).post_translate(ix, iy),
                 None,
@@ -1181,6 +1277,7 @@ impl DockState {
         }
 
         self.win.present(self.win_x, self.win_y, &pixmap);
+        self.pixmap = Some(pixmap);
         self.needs_render = false;
     }
 
@@ -1215,20 +1312,20 @@ impl DockState {
         }
 
         let icon_pm = match &drag.custom_icon {
-            Some(custom) => icons::get_custom_icon(custom, &drag.icon_path, &drag.label),
-            None => icons::get_icon(&drag.icon_path, &drag.label),
+            Some(custom) => icons::get_custom_icon_rc(custom, &drag.icon_path, &drag.label),
+            None => icons::get_icon_rc(&drag.icon_path, &drag.label),
         };
         let sx = g_icon / icon_pm.width() as f32;
         let sy = g_icon / icon_pm.height() as f32;
         let paint = PixmapPaint {
             opacity: if drag.will_remove { 0.80 } else { 0.96 },
             blend_mode: tiny_skia::BlendMode::SourceOver,
-            quality: FilterQuality::Bicubic,
+            quality: FilterQuality::Bilinear,
         };
         pixmap.draw_pixmap(
             0,
             0,
-            icon_pm.as_ref(),
+            (*icon_pm).as_ref(),
             &paint,
             Transform::from_scale(sx, sy).post_translate(icon_x, icon_y),
             None,
@@ -1451,13 +1548,19 @@ fn ease_toward(val: &mut f32, target: f32, rate: f32, eps: f32) -> (bool, bool) 
     }
 }
 
+fn exp_ease_rate(rate_at_60hz: f32, dt: f32) -> f32 {
+    let frames = (dt * 60.0).clamp(0.05, 3.0);
+    1.0 - (1.0 - rate_at_60hz).powf(frames)
+}
+
 fn step_item_motion(
     cur_scale: &mut f32,
     target_scale: f32,
     offset_x: &mut f32,
+    dt: f32,
 ) -> (bool, bool) {
-    let (m_scale, s_scale) = ease_toward(cur_scale, target_scale, 0.25, 0.001);
-    let (m_off, s_off) = ease_toward(offset_x, 0.0, 0.28, 0.35);
+    let (m_scale, s_scale) = ease_toward(cur_scale, target_scale, exp_ease_rate(0.25, dt), 0.001);
+    let (m_off, s_off) = ease_toward(offset_x, 0.0, exp_ease_rate(0.28, dt), 0.35);
     (m_scale || m_off, s_scale || s_off)
 }
 
@@ -1730,12 +1833,22 @@ unsafe extern "system" fn dock_wndproc(
             let mx = (lparam.0 as i16) as f32;
             let my = ((lparam.0 >> 16) as i16) as f32;
             let mut need_track = false;
+            let mut kill_hover_gap = false;
             let mut animate = false;
             let mut show_ghost: Option<HWND> = None;
 
             DOCK.with(|d| {
                 if let Ok(mut guard) = d.try_borrow_mut() {
                     if let Some(s) = guard.as_mut() {
+                        if s.drag.is_none()
+                            && s.pressed.is_none()
+                            && s.mouse_inside
+                            && s.tracking_leave
+                            && (mx - s.mouse_x).abs() < 0.01
+                            && (my - s.mouse_y).abs() < 0.01
+                        {
+                            return;
+                        }
                         s.mouse_x = mx;
                         s.mouse_y = my;
                         s.needs_render = true;
@@ -1879,6 +1992,7 @@ unsafe extern "system" fn dock_wndproc(
                             if !s.tracking_leave {
                                 s.tracking_leave = true;
                                 need_track = true;
+                                kill_hover_gap = true;
                             }
                             s.update_targets();
                             animate = true;
@@ -1887,6 +2001,9 @@ unsafe extern "system" fn dock_wndproc(
                 }
             });
 
+            if kill_hover_gap {
+                let _ = KillTimer(hwnd, TIMER_HOVER_GAP);
+            }
             if let Some(gh) = show_ghost {
                 let _ = SetWindowPos(
                     gh,
@@ -1913,17 +2030,47 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            let mut pt = POINT::default();
+            let got_pos = GetCursorPos(&mut pt).is_ok();
+            let mut start_hover_gap = false;
+            let mut kill_hover_gap = false;
+
             DOCK.with(|d| {
                 if let Ok(mut guard) = d.try_borrow_mut() {
                     if let Some(s) = guard.as_mut() {
-                        s.mouse_inside = false;
-                        s.tracking_leave = false;
-                        s.hovered_idx = None;
-                        s.needs_render = true;
-                        s.update_targets();
+                        let lx = (pt.x - s.win_x) as f32;
+                        let ly = (pt.y - s.win_y) as f32;
+                        let stay_in_gap = got_pos
+                            && !s.context_menu_open
+                            && s.drag.is_none()
+                            && !s.auto_hide_window_hidden
+                            && s.auto_hide_progress <= 0.05
+                            && s.in_hover_envelope(lx, ly);
+                        if stay_in_gap {
+                            s.mouse_inside = true;
+                            s.tracking_leave = false;
+                            s.mouse_x = lx;
+                            s.mouse_y = ly;
+                            s.needs_render = true;
+                            s.update_targets();
+                            start_hover_gap = true;
+                        } else {
+                            s.mouse_inside = false;
+                            s.tracking_leave = false;
+                            s.hovered_idx = None;
+                            s.needs_render = true;
+                            s.update_targets();
+                            kill_hover_gap = true;
+                        }
                     }
                 }
             });
+
+            if start_hover_gap {
+                let _ = SetTimer(hwnd, TIMER_HOVER_GAP, HOVER_GAP_POLL_MS, None);
+            } else if kill_hover_gap {
+                let _ = KillTimer(hwnd, TIMER_HOVER_GAP);
+            }
             frameclock::set_animating(true);
             LRESULT(0)
         }
@@ -2038,6 +2185,15 @@ unsafe extern "system" fn dock_wndproc(
 
             if let Some(gh) = hide_ghost {
                 let _ = ShowWindow(gh, SW_HIDE);
+                DOCK.with(|d| {
+                    if let Ok(mut guard) = d.try_borrow_mut() {
+                        if let Some(s) = guard.as_mut() {
+                            if let Some(g) = s.ghost.as_mut() {
+                                g.release_surface();
+                            }
+                        }
+                    }
+                });
             }
             if release_cap {
                 let _ = ReleaseCapture();
@@ -2297,6 +2453,47 @@ unsafe extern "system" fn dock_wndproc(
 
                 if let Some(h) = show_hwnd {
                     let _ = ShowWindow(h, SW_SHOWNA);
+                }
+                if animate {
+                    frameclock::set_animating(true);
+                }
+            } else if wparam.0 == TIMER_HOVER_GAP {
+                let mut pt = POINT::default();
+                let got_pos = GetCursorPos(&mut pt).is_ok();
+                let mut kill_hover_gap = false;
+                let mut animate = false;
+
+                DOCK.with(|d| {
+                    if let Ok(mut guard) = d.try_borrow_mut() {
+                        if let Some(s) = guard.as_mut() {
+                            if !s.mouse_inside || s.tracking_leave || s.drag.is_some() {
+                                kill_hover_gap = true;
+                                return;
+                            }
+                            let lx = (pt.x - s.win_x) as f32;
+                            let ly = (pt.y - s.win_y) as f32;
+                            if got_pos && s.in_hover_envelope(lx, ly) {
+                                if (lx - s.mouse_x).abs() > 0.5 || (ly - s.mouse_y).abs() > 0.5 {
+                                    s.mouse_x = lx;
+                                    s.mouse_y = ly;
+                                    s.needs_render = true;
+                                    s.update_targets();
+                                    animate = true;
+                                }
+                            } else {
+                                s.mouse_inside = false;
+                                s.hovered_idx = None;
+                                s.needs_render = true;
+                                s.update_targets();
+                                kill_hover_gap = true;
+                                animate = true;
+                            }
+                        }
+                    }
+                });
+
+                if kill_hover_gap {
+                    let _ = KillTimer(hwnd, TIMER_HOVER_GAP);
                 }
                 if animate {
                     frameclock::set_animating(true);
@@ -2687,8 +2884,9 @@ mod tests {
 
         let mut prev_offset = offset_x;
         let mut saw_final_snap = false;
+        let dt = 1.0 / 60.0;
         for _ in 0..64 {
-            let (moving, snapped) = step_item_motion(&mut cur_scale, 1.0, &mut offset_x);
+            let (moving, snapped) = step_item_motion(&mut cur_scale, 1.0, &mut offset_x, dt);
             assert!(offset_x >= 0.0 && offset_x <= prev_offset);
             prev_offset = offset_x;
             if !moving {
@@ -2700,7 +2898,7 @@ mod tests {
         }
         assert!(saw_final_snap);
         assert!(!item_needs_animation(cur_scale, 1.0, offset_x));
-        assert_eq!(step_item_motion(&mut cur_scale, 1.0, &mut offset_x), (false, false));
+        assert_eq!(step_item_motion(&mut cur_scale, 1.0, &mut offset_x, dt), (false, false));
 
         let mut scale = 1.0;
         let mut zero_off = 0.0;
@@ -2710,7 +2908,7 @@ mod tests {
         let mut prev_scale = scale;
         let mut scale_snapped = false;
         for _ in 0..64 {
-            let (moving, snapped) = step_item_motion(&mut scale, target, &mut zero_off);
+            let (moving, snapped) = step_item_motion(&mut scale, target, &mut zero_off, dt);
             assert!(scale >= prev_scale && scale <= target);
             prev_scale = scale;
             if !moving {
@@ -2722,7 +2920,22 @@ mod tests {
         }
         assert!(scale_snapped);
         assert!(!item_needs_animation(scale, target, zero_off));
-        assert_eq!(step_item_motion(&mut scale, target, &mut zero_off), (false, false));
+        assert_eq!(step_item_motion(&mut scale, target, &mut zero_off, dt), (false, false));
+    }
+
+    #[test]
+    fn exp_ease_rate_is_framerate_consistent() {
+        let r60 = exp_ease_rate(0.25, 1.0 / 60.0);
+        assert!((r60 - 0.25).abs() < 1e-5);
+
+        let r120 = exp_ease_rate(0.25, 1.0 / 120.0);
+        let mut a = 0.0f32;
+        ease_toward(&mut a, 1.0, r60, 0.0);
+
+        let mut b = 0.0f32;
+        ease_toward(&mut b, 1.0, r120, 0.0);
+        ease_toward(&mut b, 1.0, r120, 0.0);
+        assert!((a - b).abs() < 1e-5);
     }
 
     #[test]

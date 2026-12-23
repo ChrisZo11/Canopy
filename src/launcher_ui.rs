@@ -1,4 +1,4 @@
-use crate::config::{self, Config, DockConfig, TrayIconStyle, TrayVisibility};
+use crate::config::{self, Config, DockConfig, NotchIdleStyle, TrayIconStyle, TrayVisibility};
 use crate::frameclock;
 use crate::gfx::icons::{
     clear_cache, downsample_pixmap_area, get_custom_icon, get_exe_icon_opt, get_icon,
@@ -268,6 +268,21 @@ pub fn quantize_menubar_height(t: f32) -> i32 {
     (22.0 + t * (36.0 - 22.0)).round().clamp(22.0, 36.0) as i32
 }
 
+pub fn quantize_notch_width(t: f32) -> i32 {
+    let t = t.clamp(0.0, 1.0);
+    let raw = 130.0 + t * (320.0 - 130.0);
+    ((raw / 2.0).round() as i32 * 2).clamp(130, 320)
+}
+
+pub fn quantize_notch_height(t: f32) -> i32 {
+    let idx = (t.clamp(0.0, 1.0) * 25.0).round() as i32;
+    if idx <= 0 {
+        0
+    } else {
+        (23 + idx).clamp(24, 48)
+    }
+}
+
 pub fn icon_size_to_frac(px: i32) -> f32 {
     ((px as f32 - 36.0) / (80.0 - 36.0)).clamp(0.0, 1.0)
 }
@@ -278,6 +293,18 @@ pub fn magnify_to_frac(mag: f32) -> f32 {
 
 pub fn menubar_height_to_frac(h: i32) -> f32 {
     ((h as f32 - 22.0) / (36.0 - 22.0)).clamp(0.0, 1.0)
+}
+
+pub fn notch_width_to_frac(w: i32) -> f32 {
+    ((w as f32 - 130.0) / (320.0 - 130.0)).clamp(0.0, 1.0)
+}
+
+pub fn notch_height_to_frac(h: i32) -> f32 {
+    if h <= 0 {
+        0.0
+    } else {
+        ((h.clamp(24, 48) - 23) as f32 / 25.0).clamp(0.0, 1.0)
+    }
 }
 
 pub fn exp_smooth(cur: &mut f32, target: f32, rate: f32, dt: f32, snap_eps: f32) -> bool {
@@ -332,15 +359,17 @@ enum Tab {
     General,
     Dock,
     MenuBar,
+    Notch,
     Shortcuts,
     System,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::General,
         Tab::Dock,
         Tab::MenuBar,
+        Tab::Notch,
         Tab::Shortcuts,
         Tab::System,
     ];
@@ -350,6 +379,7 @@ impl Tab {
             Tab::General => "General",
             Tab::Dock => "Dock",
             Tab::MenuBar => "Menu Bar",
+            Tab::Notch => "Notch",
             Tab::Shortcuts => "Shortcuts",
             Tab::System => "System",
         }
@@ -360,6 +390,7 @@ impl Tab {
             Tab::General => "Shell lifecycle, Windows startup, and appearance",
             Tab::Dock => "Icon sizing, hover magnification, and pinned apps",
             Tab::MenuBar => "Top bar visibility, clock format, and status items",
+            Tab::Notch => "Top-center Dynamic Island, media visualizer, and HUD pop-ins",
             Tab::Shortcuts => "Spotlight trigger, Windows key behavior, and hotkeys",
             Tab::System => "Software updates, taskbar recovery, config files, and reset",
         }
@@ -371,6 +402,8 @@ enum SliderKind {
     DockIconSize,
     DockMagnify,
     MenuBarHeight,
+    NotchWidth,
+    NotchHeight,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,13 +418,20 @@ enum ToggleKey {
     Volume,
     Bluetooth,
     PluginsEnabled,
+    NotchEnabled,
+    NotchExpandOnHover,
+    NotchShowMedia,
+    NotchShowHud,
+    NotchAlbumAccent,
+    NotchShowLyrics,
+    NotchIncludeOtherPlayers,
     Switcher,
     AutoCheckUpdates,
     AutoInstallUpdates,
 }
 
 impl ToggleKey {
-    const ALL: [ToggleKey; 13] = [
+    const ALL: [ToggleKey; 20] = [
         ToggleKey::Startup,
         ToggleKey::HideTaskbar,
         ToggleKey::DockAutoHide,
@@ -402,6 +442,13 @@ impl ToggleKey {
         ToggleKey::Volume,
         ToggleKey::Bluetooth,
         ToggleKey::PluginsEnabled,
+        ToggleKey::NotchEnabled,
+        ToggleKey::NotchExpandOnHover,
+        ToggleKey::NotchShowMedia,
+        ToggleKey::NotchShowHud,
+        ToggleKey::NotchAlbumAccent,
+        ToggleKey::NotchShowLyrics,
+        ToggleKey::NotchIncludeOtherPlayers,
         ToggleKey::Switcher,
         ToggleKey::AutoCheckUpdates,
         ToggleKey::AutoInstallUpdates,
@@ -432,6 +479,10 @@ struct SliderVisuals {
     mag_target: f32,
     menubar_display: f32,
     menubar_target: f32,
+    notch_w_display: f32,
+    notch_w_target: f32,
+    notch_h_display: f32,
+    notch_h_target: f32,
 }
 
 impl SliderVisuals {
@@ -439,6 +490,8 @@ impl SliderVisuals {
         let icon = icon_size_to_frac(cfg.dock.icon_size);
         let mag = magnify_to_frac(cfg.dock.magnify);
         let mb = menubar_height_to_frac(cfg.menu_bar.height);
+        let nw = notch_width_to_frac(cfg.notch.width);
+        let nh = notch_height_to_frac(cfg.notch.height);
         Self {
             icon_display: icon,
             icon_target: icon,
@@ -446,6 +499,10 @@ impl SliderVisuals {
             mag_target: mag,
             menubar_display: mb,
             menubar_target: mb,
+            notch_w_display: nw,
+            notch_w_target: nw,
+            notch_h_display: nh,
+            notch_h_target: nh,
         }
     }
 
@@ -454,6 +511,8 @@ impl SliderVisuals {
             SliderKind::DockIconSize => self.icon_display,
             SliderKind::DockMagnify => self.mag_display,
             SliderKind::MenuBarHeight => self.menubar_display,
+            SliderKind::NotchWidth => self.notch_w_display,
+            SliderKind::NotchHeight => self.notch_h_display,
         }
     }
 
@@ -463,6 +522,8 @@ impl SliderVisuals {
             SliderKind::DockIconSize => self.icon_target = t,
             SliderKind::DockMagnify => self.mag_target = t,
             SliderKind::MenuBarHeight => self.menubar_target = t,
+            SliderKind::NotchWidth => self.notch_w_target = t,
+            SliderKind::NotchHeight => self.notch_h_target = t,
         }
     }
 
@@ -481,6 +542,14 @@ impl SliderVisuals {
                 self.menubar_display = t;
                 self.menubar_target = t;
             }
+            SliderKind::NotchWidth => {
+                self.notch_w_display = t;
+                self.notch_w_target = t;
+            }
+            SliderKind::NotchHeight => {
+                self.notch_h_display = t;
+                self.notch_h_target = t;
+            }
         }
     }
 
@@ -488,21 +557,29 @@ impl SliderVisuals {
         self.icon_target = icon_size_to_frac(cfg.dock.icon_size);
         self.mag_target = magnify_to_frac(cfg.dock.magnify);
         self.menubar_target = menubar_height_to_frac(cfg.menu_bar.height);
+        self.notch_w_target = notch_width_to_frac(cfg.notch.width);
+        self.notch_h_target = notch_height_to_frac(cfg.notch.height);
     }
 
     fn step(&mut self, dt: f32) -> (bool, bool) {
         let icon_before = self.icon_display;
         let mag_before = self.mag_display;
         let mb_before = self.menubar_display;
+        let nw_before = self.notch_w_display;
+        let nh_before = self.notch_h_display;
 
         let a1 = exp_smooth(&mut self.icon_display, self.icon_target, 24.0, dt, 0.0008);
         let a2 = exp_smooth(&mut self.mag_display, self.mag_target, 24.0, dt, 0.0008);
         let a3 = exp_smooth(&mut self.menubar_display, self.menubar_target, 24.0, dt, 0.0008);
+        let a4 = exp_smooth(&mut self.notch_w_display, self.notch_w_target, 24.0, dt, 0.0008);
+        let a5 = exp_smooth(&mut self.notch_h_display, self.notch_h_target, 24.0, dt, 0.0008);
 
         let changed = (self.icon_display - icon_before).abs() > 1e-6
             || (self.mag_display - mag_before).abs() > 1e-6
-            || (self.menubar_display - mb_before).abs() > 1e-6;
-        (changed, a1 || a2 || a3)
+            || (self.menubar_display - mb_before).abs() > 1e-6
+            || (self.notch_w_display - nw_before).abs() > 1e-6
+            || (self.notch_h_display - nh_before).abs() > 1e-6;
+        (changed, a1 || a2 || a3 || a4 || a5)
     }
 }
 
@@ -546,6 +623,14 @@ enum Action {
     ReloadPlugins,
     TogglePluginsEnabled,
     TogglePluginEnabled(usize),
+    ToggleNotchEnabled,
+    SetNotchIdleStyle(NotchIdleStyle),
+    ToggleNotchExpandOnHover,
+    ToggleNotchShowMedia,
+    ToggleNotchShowHud,
+    ToggleNotchAlbumAccent,
+    ToggleNotchShowLyrics,
+    ToggleNotchIncludeOtherPlayers,
     SetSpotlightHotkey(usize),
     SetWinKey(bool),
     ToggleSwitcher,
@@ -1073,6 +1158,13 @@ fn toggle_state_from(cfg: &Config, run_on_startup: bool, key: ToggleKey) -> bool
         ToggleKey::Volume => cfg.menu_bar.show_volume,
         ToggleKey::Bluetooth => cfg.menu_bar.show_bluetooth,
         ToggleKey::PluginsEnabled => cfg.menu_bar.plugins_enabled,
+        ToggleKey::NotchEnabled => cfg.notch.enabled,
+        ToggleKey::NotchExpandOnHover => cfg.notch.expand_on_hover,
+        ToggleKey::NotchShowMedia => cfg.notch.show_media,
+        ToggleKey::NotchShowHud => cfg.notch.show_hud,
+        ToggleKey::NotchAlbumAccent => cfg.notch.album_accent,
+        ToggleKey::NotchShowLyrics => cfg.notch.show_lyrics,
+        ToggleKey::NotchIncludeOtherPlayers => cfg.notch.include_other_players,
         ToggleKey::Switcher => cfg.switcher.enabled,
         ToggleKey::AutoCheckUpdates => cfg.updates.auto_check,
         ToggleKey::AutoInstallUpdates => cfg.updates.auto_install,
@@ -1275,6 +1367,20 @@ impl LauncherState {
                 let next = quantize_menubar_height(t);
                 if self.cfg.menu_bar.height != next {
                     self.cfg.menu_bar.height = next;
+                    return true;
+                }
+            }
+            SliderKind::NotchWidth => {
+                let next = quantize_notch_width(t);
+                if self.cfg.notch.width != next {
+                    self.cfg.notch.width = next;
+                    return true;
+                }
+            }
+            SliderKind::NotchHeight => {
+                let next = quantize_notch_height(t);
+                if self.cfg.notch.height != next {
+                    self.cfg.notch.height = next;
                     return true;
                 }
             }
@@ -1668,6 +1774,47 @@ impl LauncherState {
                         self.save_and_apply("Plugin disabled");
                     }
                 }
+            }
+            Action::ToggleNotchEnabled => {
+                self.cfg.notch.enabled = !self.cfg.notch.enabled;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::SetNotchIdleStyle(style) => {
+                if self.cfg.notch.idle_style != style {
+                    self.cfg.notch.idle_style = style;
+                    self.save_and_apply("Notch style updated");
+                }
+            }
+            Action::ToggleNotchExpandOnHover => {
+                self.cfg.notch.expand_on_hover = !self.cfg.notch.expand_on_hover;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::ToggleNotchShowMedia => {
+                self.cfg.notch.show_media = !self.cfg.notch.show_media;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::ToggleNotchShowHud => {
+                self.cfg.notch.show_hud = !self.cfg.notch.show_hud;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::ToggleNotchAlbumAccent => {
+                self.cfg.notch.album_accent = !self.cfg.notch.album_accent;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::ToggleNotchShowLyrics => {
+                self.cfg.notch.show_lyrics = !self.cfg.notch.show_lyrics;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
+            }
+            Action::ToggleNotchIncludeOtherPlayers => {
+                self.cfg.notch.include_other_players = !self.cfg.notch.include_other_players;
+                self.save_and_apply("Notch updated");
+                self.request_anim();
             }
             Action::SetSpotlightHotkey(idx) => {
                 let choices = ["Alt+Space", "Win+Space", "Ctrl+Space"];
@@ -2611,6 +2758,9 @@ impl LauncherState {
             }
             Tab::MenuBar => {
                 y = self.draw_tab_menubar(&mut ctx, cx, y, cw);
+            }
+            Tab::Notch => {
+                y = self.draw_tab_notch(&mut ctx, cx, y, cw);
             }
             Tab::Shortcuts => {
                 y = self.draw_tab_shortcuts(&mut ctx, cx, y, cw);
@@ -4068,6 +4218,153 @@ impl LauncherState {
         y + card_h
     }
 
+    fn draw_tab_notch(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
+        let s = ctx.s;
+        ctx.section_label(x, y, "Layout & Style");
+        y += 22.0 * s;
+
+        let row_h = 54.0 * s;
+        let seg_h = 58.0 * s;
+        let slider_h = 58.0 * s;
+        let card1_h = row_h + seg_h + slider_h * 2.0;
+        ctx.draw_card(x, y, w, card1_h);
+
+        ctx.draw_toggle_row(
+            x,
+            y,
+            w,
+            row_h,
+            "Enable Dynamic Notch",
+            "Show the top-center Dynamic Island overlay",
+            self.cfg.notch.enabled,
+            ToggleKey::NotchEnabled,
+            Action::ToggleNotchEnabled,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + row_h, w - 32.0 * s);
+
+        let style_idx = match self.cfg.notch.idle_style {
+            NotchIdleStyle::Notch => 0,
+            NotchIdleStyle::Pill => 1,
+            NotchIdleStyle::AutoHide => 2,
+        };
+        ctx.draw_segmented_row(
+            x,
+            y + row_h,
+            w,
+            seg_h,
+            "Idle Style",
+            "Appearance when idle at top edge",
+            &[
+                ("Notch", Action::SetNotchIdleStyle(NotchIdleStyle::Notch)),
+                ("Pill", Action::SetNotchIdleStyle(NotchIdleStyle::Pill)),
+                (
+                    "Auto-Hide",
+                    Action::SetNotchIdleStyle(NotchIdleStyle::AutoHide),
+                ),
+            ],
+            style_idx,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + row_h + seg_h, w - 32.0 * s);
+
+        let w_t = self.sliders.display(SliderKind::NotchWidth);
+        let w_dragging = self
+            .dragging_slider
+            .is_some_and(|d| d.kind == SliderKind::NotchWidth);
+        ctx.draw_slider_row(
+            x,
+            y + row_h + seg_h,
+            w,
+            slider_h,
+            "Compact Width",
+            &format!("{} px", self.cfg.notch.width),
+            w_t,
+            SliderKind::NotchWidth,
+            w_dragging,
+        );
+        ctx.draw_divider(x + 16.0 * s, y + row_h + seg_h + slider_h, w - 32.0 * s);
+
+        let h_t = self.sliders.display(SliderKind::NotchHeight);
+        let h_dragging = self
+            .dragging_slider
+            .is_some_and(|d| d.kind == SliderKind::NotchHeight);
+        let h_label = if self.cfg.notch.height <= 0 {
+            "Auto".to_string()
+        } else {
+            format!("{} px", self.cfg.notch.height)
+        };
+        ctx.draw_slider_row(
+            x,
+            y + row_h + seg_h + slider_h,
+            w,
+            slider_h,
+            "Compact Height",
+            &h_label,
+            h_t,
+            SliderKind::NotchHeight,
+            h_dragging,
+        );
+        y += card1_h + 18.0 * s;
+
+        ctx.section_label(x, y, "Features");
+        y += 22.0 * s;
+        let feat_row_h = 52.0 * s;
+        let feat_items: [(&str, &str, bool, ToggleKey, Action); 6] = [
+            (
+                "Expand on Hover",
+                "Open the compact notch when the cursor hovers over it",
+                self.cfg.notch.expand_on_hover,
+                ToggleKey::NotchExpandOnHover,
+                Action::ToggleNotchExpandOnHover,
+            ),
+            (
+                "Media Player & Visualizer",
+                "Show album art, playback controls, and live audio bars",
+                self.cfg.notch.show_media,
+                ToggleKey::NotchShowMedia,
+                Action::ToggleNotchShowMedia,
+            ),
+            (
+                "System HUD Pop-ins",
+                "Show volume, mute, and brightness overlays in the notch",
+                self.cfg.notch.show_hud,
+                ToggleKey::NotchShowHud,
+                Action::ToggleNotchShowHud,
+            ),
+            (
+                "Album Art Accent",
+                "Tint the visualizer and glow to match current track art",
+                self.cfg.notch.album_accent,
+                ToggleKey::NotchAlbumAccent,
+                Action::ToggleNotchAlbumAccent,
+            ),
+            (
+                "Synced Song Lyrics",
+                "Fetch and display time-synced lyrics for the active track",
+                self.cfg.notch.show_lyrics,
+                ToggleKey::NotchShowLyrics,
+                Action::ToggleNotchShowLyrics,
+            ),
+            (
+                "Include Other Media Players",
+                "Fall back to other active players in Automatic mode",
+                self.cfg.notch.include_other_players,
+                ToggleKey::NotchIncludeOtherPlayers,
+                Action::ToggleNotchIncludeOtherPlayers,
+            ),
+        ];
+        let feat_h = (feat_items.len() as f32) * feat_row_h;
+        ctx.draw_card(x, y, w, feat_h);
+        for (i, (title, sub, val, key, act)) in feat_items.into_iter().enumerate() {
+            let ry = y + (i as f32) * feat_row_h;
+            if i > 0 {
+                ctx.draw_divider(x + 16.0 * s, ry, w - 32.0 * s);
+            }
+            ctx.draw_toggle_row(x, ry, w, feat_row_h, title, sub, val, key, act);
+        }
+        y += feat_h;
+        y
+    }
+
     fn draw_tab_shortcuts(&self, ctx: &mut ContentCtx<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = ctx.s;
         ctx.section_label(x, y, "Spotlight & Switcher");
@@ -5522,6 +5819,16 @@ fn draw_tab_icon(
                 }
             }
         }
+        Tab::Notch => {
+            if let Some(frame) = rounded_rect(u * 0.09, u * 0.16, u * 0.82, u * 0.68, u * 0.14) {
+                stroke_path_round(hi, &frame, col, sw);
+            }
+            let (nw, nh) = if active { (0.44, 0.24) } else { (0.38, 0.20) };
+            let nx = (1.0 - nw) * 0.5;
+            if let Some(pill) = rounded_rect(u * nx, u * 0.18, u * nw, u * nh, u * (nh * 0.48)) {
+                fill_path(hi, &pill, col);
+            }
+        }
         Tab::Shortcuts => {
             if let Some(cap) = rounded_rect(u * 0.10, u * 0.18, u * 0.80, u * 0.64, u * 0.16) {
                 if active {
@@ -6192,6 +6499,19 @@ mod tests {
         assert_eq!(quantize_menubar_height(0.5), 29);
         assert_eq!(quantize_menubar_height(1.0), 36);
         assert_eq!(quantize_menubar_height(1.4), 36);
+
+        assert_eq!(quantize_notch_width(-0.5), 130);
+        assert_eq!(quantize_notch_width(0.0), 130);
+        assert_eq!(quantize_notch_width(0.5), 226);
+        assert_eq!(quantize_notch_width(1.0), 320);
+        assert_eq!(quantize_notch_width(1.5), 320);
+
+        assert_eq!(quantize_notch_height(-0.5), 0);
+        assert_eq!(quantize_notch_height(0.0), 0);
+        assert_eq!(quantize_notch_height(0.04), 24);
+        assert_eq!(quantize_notch_height(0.52), 36);
+        assert_eq!(quantize_notch_height(1.0), 48);
+        assert_eq!(quantize_notch_height(1.5), 48);
     }
 
     #[test]
@@ -6267,6 +6587,24 @@ mod tests {
         assert_eq!(menubar_height_to_frac(60), 1.0);
         for h in 22..=36 {
             assert_eq!(quantize_menubar_height(menubar_height_to_frac(h)), h);
+        }
+
+        assert_eq!(notch_width_to_frac(50), 0.0);
+        assert_eq!(notch_width_to_frac(130), 0.0);
+        assert_eq!(notch_width_to_frac(320), 1.0);
+        assert_eq!(notch_width_to_frac(500), 1.0);
+        for w in (130..=320).step_by(2) {
+            assert_eq!(quantize_notch_width(notch_width_to_frac(w)), w);
+        }
+
+        assert_eq!(notch_height_to_frac(-5), 0.0);
+        assert_eq!(notch_height_to_frac(0), 0.0);
+        assert_eq!(notch_height_to_frac(24), 1.0 / 25.0);
+        assert_eq!(notch_height_to_frac(48), 1.0);
+        assert_eq!(notch_height_to_frac(80), 1.0);
+        assert_eq!(quantize_notch_height(notch_height_to_frac(0)), 0);
+        for h in 24..=48 {
+            assert_eq!(quantize_notch_height(notch_height_to_frac(h)), h);
         }
     }
 

@@ -29,6 +29,67 @@ pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// Builds a notch path flush with the top edge `y`, with concave top ears and convex bottom corners.
+pub fn notch_shape(x: f32, y: f32, w: f32, h: f32, top_ear_r: f32, bottom_r: f32) -> Option<Path> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let ear = if top_ear_r.is_finite() {
+        top_ear_r.max(0.0)
+    } else {
+        0.0
+    }
+    .min(w * 0.25)
+    .min(h * 0.5);
+    let inner_w = (w - 2.0 * ear).max(0.0);
+    let br = if bottom_r.is_finite() {
+        bottom_r.max(0.0)
+    } else {
+        0.0
+    }
+    .min(inner_w * 0.5)
+    .min((h - ear).max(0.0));
+
+    const KAPPA: f32 = 0.552_284_8;
+    let ke = KAPPA * ear;
+    let kb = KAPPA * br;
+    let x1 = x + w;
+    let y1 = y + h;
+    let right_x = x1 - ear;
+    let left_x = x + ear;
+
+    let mut pb = PathBuilder::new();
+    // Flush top edge
+    pb.move_to(x, y);
+    pb.line_to(x1, y);
+
+    // Concave top-right ear curving inward from (x + w, y) to (x + w - ear, y + ear), center (x + w, y + ear)
+    if ear > 0.01 {
+        pb.cubic_to(x1 - ke, y, right_x, y + ear - ke, right_x, y + ear);
+    }
+
+    // Straight right edge and convex bottom-right corner
+    pb.line_to(right_x, y1 - br);
+    if br > 0.01 {
+        pb.cubic_to(right_x, y1 - br + kb, right_x - br + kb, y1, right_x - br, y1);
+    }
+
+    // Straight bottom edge and convex bottom-left corner
+    pb.line_to(left_x + br, y1);
+    if br > 0.01 {
+        pb.cubic_to(left_x + br - kb, y1, left_x, y1 - br + kb, left_x, y1 - br);
+    }
+
+    // Straight left edge and concave top-left ear curving outward from (x + ear, y + ear) to (x, y), center (x, y + ear)
+    pb.line_to(left_x, y + ear);
+    if ear > 0.01 {
+        pb.cubic_to(left_x, y + ear - ke, x + ke, y, x, y);
+    }
+
+    pb.close();
+    pb.finish()
+}
+
 /// Appends a smooth circular arc segment to `pb` from `start_deg` to `end_deg`.
 pub fn add_circular_arc(
     pb: &mut PathBuilder,
@@ -279,5 +340,78 @@ pub fn draw_clear_glass_pill(
     if let Some(body) = rounded_rect(x, y, w, h, radius) {
         fill_path(pixmap, &body, Color::from_rgba8(245, 248, 252, 48));
         stroke_path(pixmap, &body, Color::from_rgba8(255, 255, 255, 92), 1.0 * scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds_are_finite(path: &Path) -> bool {
+        let b = path.bounds();
+        b.left().is_finite() && b.top().is_finite() && b.right().is_finite() && b.bottom().is_finite()
+    }
+
+    #[test]
+    fn notch_shape_normal_bounds() {
+        let p = notch_shape(10.0, 0.0, 200.0, 32.0, 8.0, 10.0).expect("valid notch");
+        assert!(bounds_are_finite(&p));
+        let b = p.bounds();
+        assert!((b.left() - 10.0).abs() < 0.01);
+        assert!((b.top() - 0.0).abs() < 0.01);
+        assert!((b.right() - 210.0).abs() < 0.01);
+        assert!((b.bottom() - 32.0).abs() < 0.01);
+
+        // With top-left ear center (10, 8) and ear = 8, pixel (16, 1) (r ≈ 9.2 > 8) is inside the
+        // filled flare, while (12, 1) (r ≈ 7.0 < 8) is inside the concave cutout.
+        let mut pm = Pixmap::new(220, 40).expect("pixmap");
+        fill_path(&mut pm, &p, Color::WHITE);
+        let top_left_flare_in = pm.pixel(16, 1).unwrap().alpha();
+        let top_right_flare_in = pm.pixel(203, 1).unwrap().alpha();
+        let top_ear_cutout = pm.pixel(12, 1).unwrap().alpha();
+        let top_ear_below_cutout = pm.pixel(12, 12).unwrap().alpha();
+        let center_in = pm.pixel(110, 16).unwrap().alpha();
+        let bottom_corner_cutout = pm.pixel(19, 31).unwrap().alpha();
+        assert_eq!(top_left_flare_in, 255, "top-left flare should be filled");
+        assert_eq!(top_right_flare_in, 255, "top-right flare should be filled");
+        assert_eq!(top_ear_cutout, 0, "concave cutout inside ear circle should be empty");
+        assert_eq!(top_ear_below_cutout, 0, "area below ear should be empty");
+        assert_eq!(center_in, 255, "center should be opaque");
+        assert_eq!(bottom_corner_cutout, 0, "bottom corner outside radius should be empty");
+    }
+
+    #[test]
+    fn notch_shape_zero_ear() {
+        let p = notch_shape(0.0, 0.0, 120.0, 28.0, 0.0, 8.0).expect("valid zero-ear notch");
+        assert!(bounds_are_finite(&p));
+        let b = p.bounds();
+        assert!((b.left() - 0.0).abs() < 0.01);
+        assert!((b.right() - 120.0).abs() < 0.01);
+        assert!((b.bottom() - 28.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn notch_shape_small_degenerate_clamps_safely() {
+        let p = notch_shape(5.0, 2.0, 12.0, 6.0, 50.0, 50.0).expect("clamped notch");
+        assert!(bounds_are_finite(&p));
+        let b = p.bounds();
+        assert!((b.left() - 5.0).abs() < 0.01);
+        assert!((b.top() - 2.0).abs() < 0.01);
+        assert!((b.right() - 17.0).abs() < 0.01);
+        assert!((b.bottom() - 8.0).abs() < 0.01);
+
+        let neg = notch_shape(0.0, 0.0, 40.0, 20.0, -5.0, -10.0).expect("negative radii clamped");
+        assert!(bounds_are_finite(&neg));
+
+        let nan_r = notch_shape(0.0, 0.0, 40.0, 20.0, f32::NAN, f32::NAN).expect("nan radii clamped");
+        assert!(bounds_are_finite(&nan_r));
+    }
+
+    #[test]
+    fn notch_shape_zero_or_invalid_size_returns_none() {
+        assert!(notch_shape(0.0, 0.0, 0.0, 20.0, 6.0, 6.0).is_none());
+        assert!(notch_shape(0.0, 0.0, 20.0, 0.0, 6.0, 6.0).is_none());
+        assert!(notch_shape(0.0, 0.0, -10.0, 20.0, 6.0, 6.0).is_none());
+        assert!(notch_shape(f32::NAN, 0.0, 20.0, 20.0, 6.0, 6.0).is_none());
     }
 }

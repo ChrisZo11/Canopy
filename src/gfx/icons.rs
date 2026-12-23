@@ -8,6 +8,7 @@ use std::ffi::{c_void, OsStr};
 use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, PCWSTR};
@@ -25,7 +26,10 @@ use windows::Win32::UI::Shell::{
     SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 
-const MAX_MENUBAR_ICON_CACHE: usize = 128;
+const MAX_ICON_CACHE: usize = 96;
+const MAX_EXE_ICON_CACHE: usize = 64;
+const MAX_MENUBAR_ICON_CACHE: usize = 48;
+const MAX_DOCK_SCALED_ICON_CACHE: usize = 64;
 
 #[derive(Hash, PartialEq, Eq)]
 struct MenubarIconKey {
@@ -39,48 +43,95 @@ struct MenubarIconKey {
 }
 
 thread_local! {
-    static ICON_CACHE: RefCell<HashMap<String, Pixmap>> = RefCell::new(HashMap::new());
+    static ICON_CACHE: RefCell<HashMap<String, Rc<Pixmap>>> = RefCell::new(HashMap::new());
+    static DOCK_SCALED_ICON_CACHE: RefCell<HashMap<(String, u32), Rc<Pixmap>>> = RefCell::new(HashMap::new());
     static EXE_ICON_CACHE: RefCell<HashMap<String, Option<Pixmap>>> = RefCell::new(HashMap::new());
     static MENUBAR_ICON_CACHE: RefCell<HashMap<MenubarIconKey, Pixmap>> = RefCell::new(HashMap::new());
 }
 
 static APPS_FOLDER_FAMILY_MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
 
-pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
+pub fn get_icon_rc(parsing_path: &str, fallback_name: &str) -> Rc<Pixmap> {
     let key = parsing_path.to_ascii_lowercase();
     if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return existing;
     }
 
-    let pixmap = load_shell_icon(parsing_path, 128)
-        .unwrap_or_else(|| make_fallback_icon(fallback_name, 128));
+    let pixmap = Rc::new(
+        load_shell_icon(parsing_path, 128)
+            .unwrap_or_else(|| make_fallback_icon(fallback_name, 128)),
+    );
 
     ICON_CACHE.with(|c| {
-        c.borrow_mut().insert(key, pixmap.clone());
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_ICON_CACHE {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&pixmap));
     });
     pixmap
 }
 
+pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
+    (*get_icon_rc(parsing_path, fallback_name)).clone()
+}
+
 /// Load a user-chosen custom icon image (`.png`, `.ico`, `.jpg`, `.webp`, `.bmp`, ...)
 /// with fallback to the app's default icon if the custom image cannot be loaded.
-pub fn get_custom_icon(
+pub fn get_custom_icon_rc(
     custom_image_path: &str,
     fallback_parsing_path: &str,
     fallback_name: &str,
-) -> Pixmap {
+) -> Rc<Pixmap> {
     let key = format!("custom:{}", custom_image_path.to_ascii_lowercase());
     if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return existing;
     }
 
     if let Some(pixmap) = load_custom_image(custom_image_path, 128) {
+        let rc = Rc::new(pixmap);
         ICON_CACHE.with(|c| {
-            c.borrow_mut().insert(key, pixmap.clone());
+            let mut map = c.borrow_mut();
+            if map.len() >= MAX_ICON_CACHE {
+                map.clear();
+            }
+            map.insert(key, Rc::clone(&rc));
         });
-        return pixmap;
+        return rc;
     }
 
-    get_icon(fallback_parsing_path, fallback_name)
+    get_icon_rc(fallback_parsing_path, fallback_name)
+}
+
+pub fn get_custom_icon(
+    custom_image_path: &str,
+    fallback_parsing_path: &str,
+    fallback_name: &str,
+) -> Pixmap {
+    (*get_custom_icon_rc(custom_image_path, fallback_parsing_path, fallback_name)).clone()
+}
+
+/// Returns a cached downsampled icon at `target_px` using area-averaging for crisp base-size dock icons.
+pub fn get_scaled_icon_rc(cache_key: &str, src: &Rc<Pixmap>, target_px: u32) -> Rc<Pixmap> {
+    let target = target_px.max(1);
+    if src.width() == target && src.height() == target {
+        return Rc::clone(src);
+    }
+    let key = (cache_key.to_ascii_lowercase(), target);
+    if let Some(existing) = DOCK_SCALED_ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return existing;
+    }
+    let scaled = fit_pixmap_square(src, target)
+        .map(Rc::new)
+        .unwrap_or_else(|| Rc::clone(src));
+    DOCK_SCALED_ICON_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_DOCK_SCALED_ICON_CACHE {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&scaled));
+    });
+    scaled
 }
 
 pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
@@ -91,15 +142,20 @@ pub fn get_exe_icon_opt(path: &str) -> Option<Pixmap> {
     if let Some(existing) = EXE_ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return existing;
     }
-    let pixmap = load_shell_icon(path, 128);
+    let pixmap = load_shell_icon(path, 64);
     EXE_ICON_CACHE.with(|c| {
-        c.borrow_mut().insert(key, pixmap.clone());
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_EXE_ICON_CACHE {
+            map.clear();
+        }
+        map.insert(key, pixmap.clone());
     });
     pixmap
 }
 
 pub fn clear_cache() {
     ICON_CACHE.with(|c| c.borrow_mut().clear());
+    DOCK_SCALED_ICON_CACHE.with(|c| c.borrow_mut().clear());
     EXE_ICON_CACHE.with(|c| c.borrow_mut().clear());
     MENUBAR_ICON_CACHE.with(|c| c.borrow_mut().clear());
 }
@@ -429,9 +485,13 @@ pub fn load_custom_menubar_icon(
     let raw = if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         existing
     } else {
-        let loaded = load_custom_image(image_path, 128)?;
+        let loaded = Rc::new(load_custom_image(image_path, 128)?);
         ICON_CACHE.with(|c| {
-            c.borrow_mut().insert(key, loaded.clone());
+            let mut map = c.borrow_mut();
+            if map.len() >= MAX_ICON_CACHE {
+                map.clear();
+            }
+            map.insert(key, Rc::clone(&loaded));
         });
         loaded
     };

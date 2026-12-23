@@ -384,18 +384,39 @@ unsafe extern "system" fn about_canopy_wndproc(
             });
             if close {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                ABOUT_CANOPY.with(|a| {
+                    if let Ok(mut g) = a.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.win.release_surface();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                ABOUT_CANOPY.with(|a| {
+                    if let Ok(mut g) = a.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.win.release_surface();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                ABOUT_CANOPY.with(|a| {
+                    if let Ok(mut g) = a.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.win.release_surface();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
@@ -541,12 +562,26 @@ unsafe extern "system" fn about_wndproc(
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                ABOUT.with(|a| {
+                    if let Ok(mut g) = a.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.win.release_surface();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                ABOUT.with(|a| {
+                    if let Ok(mut g) = a.try_borrow_mut() {
+                        if let Some(s) = g.as_mut() {
+                            s.win.release_surface();
+                        }
+                    }
+                });
             }
             LRESULT(0)
         }

@@ -153,6 +153,7 @@ pub fn commit() {
             .get(st.selected)
             .and_then(|a| a.windows.first().copied());
         st.apps.clear();
+        st.win.release_surface();
         Some((st.win.hwnd, was_visible, top_win))
     });
 
@@ -165,6 +166,9 @@ pub fn commit() {
             if was_visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+        }
+        if was_visible {
+            crate::trim_working_set();
         }
         if !crate::is_demo_mode() {
             if let Some(win) = top_win {
@@ -183,6 +187,7 @@ pub fn cancel() {
         st.active = false;
         st.visible = false;
         st.apps.clear();
+        st.win.release_surface();
         Some(st.win.hwnd)
     });
     hooks::clear_switcher_active();
@@ -193,6 +198,7 @@ pub fn cancel() {
             let _ = KillTimer(h, TIMER_SAFETY);
             let _ = ShowWindow(h, SW_HIDE);
         }
+        crate::trim_working_set();
     }
 }
 
@@ -211,6 +217,7 @@ pub fn quit_selected() {
         if st.apps.is_empty() {
             st.active = false;
             st.visible = false;
+            st.win.release_surface();
             unsafe {
                 let _ = ShowWindow(st.win.hwnd, SW_HIDE);
             }

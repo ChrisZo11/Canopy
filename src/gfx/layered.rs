@@ -169,6 +169,12 @@ impl LayeredWindow {
         }
     }
 
+    pub fn release_surface(&mut self) {
+        unsafe {
+            self.free_dib();
+        }
+    }
+
     unsafe fn free_dib(&mut self) {
         if !self.mem_dc.is_invalid() {
             if !self.old_obj.is_invalid() {
@@ -198,13 +204,12 @@ impl LayeredWindow {
         let pixel_count = (w * h) as usize;
         unsafe {
             let dst = std::slice::from_raw_parts_mut(self.bits, pixel_count * 4);
-            for i in 0..pixel_count {
-                let o = i * 4;
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
                 // RGBA -> BGRA (both premultiplied)
-                dst[o] = src[o + 2];
-                dst[o + 1] = src[o + 1];
-                dst[o + 2] = src[o];
-                dst[o + 3] = src[o + 3];
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
             }
 
             let pt_dst = POINT { x, y };

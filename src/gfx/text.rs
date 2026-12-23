@@ -15,7 +15,6 @@ pub enum FontKind {
 
 struct FontSet {
     regular: Font,
-    medium: Font,
     bold: Font,
     icons: Option<Font>,
 }
@@ -31,6 +30,8 @@ struct CachedGlyph {
     metrics: Metrics,
     bitmap: Vec<u8>,
 }
+
+const MAX_GLYPH_CACHE: usize = 2048;
 
 static FONTS: OnceLock<FontSet> = OnceLock::new();
 static GLYPH_CACHE: OnceLock<Mutex<HashMap<GlyphKey, CachedGlyph>>> = OnceLock::new();
@@ -66,18 +67,13 @@ fn load_font(names: &[&str]) -> Option<Font> {
 
 fn fonts() -> &'static FontSet {
     FONTS.get_or_init(|| {
-        let regular = load_font(&["Geist-Regular.ttf", "segoeui.ttf", "arial.ttf"])
-            .expect("Failed to load regular system font");
-
-        let medium = load_font(&[
+        let regular = load_font(&[
             "Geist-Medium.ttf",
             "Geist-Regular.ttf",
             "segoeui.ttf",
             "arial.ttf",
         ])
-        .unwrap_or_else(|| {
-            load_font(&["segoeui.ttf", "arial.ttf"]).expect("Failed to load fallback font")
-        });
+        .expect("Failed to load regular system font");
 
         let bold = load_font(&[
             "Geist-SemiBold.ttf",
@@ -93,7 +89,6 @@ fn fonts() -> &'static FontSet {
 
         FontSet {
             regular,
-            medium,
             bold,
             icons,
         }
@@ -103,8 +98,7 @@ fn fonts() -> &'static FontSet {
 fn font_for(kind: FontKind) -> &'static Font {
     let fs = fonts();
     match kind {
-        FontKind::Regular => &fs.regular,
-        FontKind::Medium => &fs.medium,
+        FontKind::Regular | FontKind::Medium => &fs.regular,
         FontKind::Bold => &fs.bold,
         FontKind::Icons => fs.icons.as_ref().unwrap_or(&fs.regular),
     }
@@ -121,6 +115,9 @@ where
         kind,
     };
     let mut guard = cache.lock().unwrap();
+    if !guard.contains_key(&key) && guard.len() >= MAX_GLYPH_CACHE {
+        guard.clear();
+    }
     let entry = guard.entry(key).or_insert_with(|| {
         let font = font_for(kind);
         let (metrics, bitmap) = font.rasterize(ch, px);

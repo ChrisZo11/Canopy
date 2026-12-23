@@ -21,6 +21,72 @@ pub struct Config {
     pub hide_taskbar: bool,
     #[serde(default)]
     pub updates: UpdatesConfig,
+    #[serde(default)]
+    pub notch: NotchConfig,
+}
+
+fn default_notch_width() -> i32 {
+    188
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum NotchIdleStyle {
+    #[default]
+    Notch,
+    Pill,
+    AutoHide,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NotchConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub idle_style: NotchIdleStyle,
+    #[serde(default = "default_notch_width")]
+    pub width: i32,          // DIPs, default 188, valid 130..=320
+    #[serde(default)]
+    pub height: i32,         // DIPs, 0 = match menu_bar.height (min 26), else 24..=48
+    #[serde(default = "default_true")]
+    pub expand_on_hover: bool,
+    #[serde(default = "default_true")]
+    pub show_media: bool,
+    #[serde(default = "default_true")]
+    pub show_hud: bool,
+    #[serde(default = "default_true")]
+    pub album_accent: bool,
+    #[serde(default)]
+    pub accent_color: String, // optional "#RRGGBB", empty = auto/album
+    #[serde(default = "default_true")]
+    pub show_lyrics: bool,
+    #[serde(default)]
+    pub preferred_player: String,
+    #[serde(default = "default_true")]
+    pub include_other_players: bool,
+    #[serde(default)]
+    pub wallpaper_dir: String,
+}
+
+impl Default for NotchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_style: NotchIdleStyle::Notch,
+            width: default_notch_width(),
+            height: 0,
+            expand_on_hover: true,
+            show_media: true,
+            show_hud: true,
+            album_accent: true,
+            accent_color: String::new(),
+            show_lyrics: true,
+            preferred_player: String::new(),
+            include_other_players: true,
+            wallpaper_dir: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +224,7 @@ impl Default for Config {
             quick_look: QuickLookConfig::default(),
             hide_taskbar: true,
             updates: UpdatesConfig::default(),
+            notch: NotchConfig::default(),
         }
     }
 }
@@ -588,5 +655,97 @@ mod tests {
 
         mb.plugins_enabled = false;
         assert!(!mb.is_plugin_enabled("weather"));
+    }
+
+    #[test]
+    fn notch_config_defaults_and_backward_compat() {
+        let def = NotchConfig::default();
+        assert!(def.enabled);
+        assert_eq!(def.idle_style, NotchIdleStyle::Notch);
+        assert_eq!(def.width, 188);
+        assert_eq!(def.height, 0);
+        assert!(def.expand_on_hover);
+        assert!(def.show_media);
+        assert!(def.show_hud);
+        assert!(def.album_accent);
+        assert!(def.accent_color.is_empty());
+        assert!(def.show_lyrics);
+        assert!(def.preferred_player.is_empty());
+        assert!(def.include_other_players);
+
+        let empty: Config = serde_json::from_str("{}").expect("empty config should parse");
+        assert_eq!(empty.notch, def);
+
+        let legacy: Config = serde_json::from_str(
+            r#"{"theme":"dark","hideTaskbar":false,"menuBar":{"enabled":true,"height":28}}"#,
+        )
+        .expect("legacy config without notch should parse");
+        assert_eq!(legacy.theme, "dark");
+        assert!(!legacy.hide_taskbar);
+        assert_eq!(legacy.notch, def);
+
+        let partial: Config = serde_json::from_str(
+            r#"{"notch":{"idleStyle":"pill","width":220,"showHud":false}}"#,
+        )
+        .expect("partial notch config should parse");
+        assert!(partial.notch.enabled);
+        assert_eq!(partial.notch.idle_style, NotchIdleStyle::Pill);
+        assert_eq!(partial.notch.width, 220);
+        assert_eq!(partial.notch.height, 0);
+        assert!(partial.notch.expand_on_hover);
+        assert!(partial.notch.show_media);
+        assert!(!partial.notch.show_hud);
+        assert!(partial.notch.album_accent);
+        assert!(partial.notch.accent_color.is_empty());
+        assert!(partial.notch.show_lyrics);
+        assert!(partial.notch.preferred_player.is_empty());
+        assert!(partial.notch.include_other_players);
+
+        let legacy_notch: Config = serde_json::from_str(
+            r##"{"notch":{"enabled":true,"idleStyle":"notch","width":200,"height":30,"expandOnHover":false,"showMedia":true,"showHud":true,"albumAccent":false,"accentColor":"#123456","showSessions":true,"showClipboardToast":false}}"##,
+        )
+        .expect("legacy notch config with removed showSessions/showClipboardToast should parse");
+        assert_eq!(legacy_notch.notch.width, 200);
+        assert_eq!(legacy_notch.notch.height, 30);
+        assert!(!legacy_notch.notch.expand_on_hover);
+        assert_eq!(legacy_notch.notch.accent_color, "#123456");
+        assert!(legacy_notch.notch.show_lyrics);
+        assert!(legacy_notch.notch.preferred_player.is_empty());
+        assert!(legacy_notch.notch.include_other_players);
+    }
+
+    #[test]
+    fn notch_config_roundtrip_all_idle_styles() {
+        for (style, expected_json) in [
+            (NotchIdleStyle::Notch, r#""notch""#),
+            (NotchIdleStyle::Pill, r#""pill""#),
+            (NotchIdleStyle::AutoHide, r#""autoHide""#),
+        ] {
+            let style_json = serde_json::to_string(&style).expect("serialize idle style");
+            assert_eq!(style_json, expected_json);
+
+            let cfg = Config {
+                notch: NotchConfig {
+                    enabled: style != NotchIdleStyle::AutoHide,
+                    idle_style: style,
+                    width: 240,
+                    height: 32,
+                    expand_on_hover: false,
+                    show_media: true,
+                    show_hud: false,
+                    album_accent: false,
+                    accent_color: "#0A84FF".to_string(),
+                    show_lyrics: false,
+                    preferred_player: "Spotify".to_string(),
+                    include_other_players: false,
+                    wallpaper_dir: r"C:\Walls".to_string(),
+                },
+                ..Config::default()
+            };
+            let json = serde_json::to_string(&cfg).expect("serialize config with notch");
+            let back: Config =
+                serde_json::from_str(&json).expect("deserialize config with notch");
+            assert_eq!(back.notch, cfg.notch);
+        }
     }
 }

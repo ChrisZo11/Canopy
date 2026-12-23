@@ -25,6 +25,8 @@ pub const WM_APP_CHECK_UPDATE: u32 = WM_APP_BASE + 23;
 pub const WM_APP_SHOW_ABOUT_CANOPY: u32 = WM_APP_BASE + 24;
 pub const WM_APP_PLUGINS_UPDATED: u32 = WM_APP_BASE + 25;
 pub const WM_APP_REFRESH_SYSTRAY: u32 = WM_APP_BASE + 26;
+pub const WM_APP_NOTCH_VOLUME_HUD: u32 = WM_APP_BASE + 27;
+pub const WM_APP_NOTCH_UPDATE: u32 = WM_APP_BASE + 28;
 
 pub const TIMER_CONFIG_POLL: usize = 1;
 pub const TIMER_TASKBAR_RESHOW: usize = 2;
@@ -33,6 +35,8 @@ pub const TIMER_TASKBAR_GUARD: usize = 4;
 pub const TIMER_DEMO: usize = 5;
 pub const TIMER_UPDATE_CHECK: usize = 6;
 pub const TIMER_FULLSCREEN_SYNC: usize = 7;
+pub const TIMER_NOTCH_VOL_HUD: usize = 8;
+pub const TIMER_TRIM_MEMORY: usize = 9;
 
 pub const HOTKEY_EMERGENCY_QUIT: i32 = 1;
 

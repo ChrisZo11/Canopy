@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::msg::{
-    INJECT_MAGIC, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT, WM_APP_SWITCHER_NEXT,
-    WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED, WM_APP_SWITCHER_SAME_APP_NEXT,
-    WM_APP_TOGGLE_SPOTLIGHT,
+    INJECT_MAGIC, WM_APP_NOTCH_VOLUME_HUD, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT,
+    WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
+    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_TOGGLE_SPOTLIGHT,
 };
 use crate::tracker;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_OEM_3, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB,
+    VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
@@ -225,6 +225,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     }
 
     if is_down {
+        // Volume keys: trigger notch HUD while letting Windows handle the key normally
+        if vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0 {
+            post_core(WM_APP_NOTCH_VOLUME_HUD);
+        }
+
         // Spotlight hotkey
         if vk == VK_SPACE.0 {
             let spot_match = match SPOTLIGHT_MOD.load(Ordering::Relaxed) {

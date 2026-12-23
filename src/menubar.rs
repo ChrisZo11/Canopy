@@ -34,10 +34,11 @@ use windows::Win32::UI::Shell::{ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetForegroundWindow, KillTimer,
     PostMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNA, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNA, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -130,6 +131,22 @@ thread_local! {
     static MENUBAR: RefCell<Option<MenuBarState>> = const { RefCell::new(None) };
 }
 
+#[allow(dead_code)]
+pub fn hwnd() -> Option<HWND> {
+    MENUBAR.with(|m| m.borrow().as_ref().map(|s| s.win.hwnd))
+}
+
+pub fn compute_notch_bounds(wf: f32, scale: f32, notch_reserve_px: f32) -> (f32, f32) {
+    if notch_reserve_px <= 0.0 {
+        return (wf * 0.62, wf * 0.62);
+    }
+    let notch_left = ((wf - notch_reserve_px) * 0.5).max(0.0);
+    let notch_right = ((wf + notch_reserve_px) * 0.5).min(wf);
+    let menu_max_x = (notch_left - 8.0 * scale).min(wf * 0.62).max(0.0);
+    let right_min_x = (notch_right + 8.0 * scale).max(menu_max_x).min(wf);
+    (menu_max_x, right_min_x)
+}
+
 pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
     if !cfg.menu_bar.enabled {
         return Ok(());
@@ -193,6 +210,7 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
         let _ = SetTimer(hwnd, TIMER_BATTERY, 30_000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
     }
+    crate::notch::ensure_above_menubar();
     Ok(())
 }
 
@@ -233,6 +251,7 @@ pub fn update_appbar_pos() {
     if let Some((hwnd, rc)) = params {
         taskbar::position_appbar(hwnd, ABE_TOP, rc);
     }
+    crate::notch::ensure_above_menubar();
 }
 
 pub fn set_fullscreen_lowered(lowered: bool) {
@@ -261,6 +280,9 @@ pub fn set_fullscreen_lowered(lowered: bool) {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
             );
+        }
+        if !lowered {
+            crate::notch::ensure_above_menubar();
         }
     }
 }
@@ -384,6 +406,7 @@ pub fn apply_config(cfg: &Config, core_hwnd: HWND) {
         update_appbar_pos();
         schedule_clock_timer(h, &fmt);
     }
+    crate::notch::ensure_above_menubar();
 }
 
 pub fn open_apple_menu_from_core() {
@@ -531,6 +554,9 @@ impl MenuBarState {
 
         self.hits.clear();
 
+        let notch_reserve = crate::notch::reserved_center_width_px(&self.cfg, s);
+        let (menu_max_x, right_min_x) = compute_notch_bounds(wf, s, notch_reserve);
+
         // Left: 14 dip 2x2 squircle logo rendered via 4x SSAA
         let pad_x = 12.0 * s;
         let logo_w = 18.0 * s;
@@ -559,7 +585,12 @@ impl MenuBarState {
         let (_, ah) = measure(&self.active_app, app_font, FontKind::Bold);
         let app_x = lx + logo_w + 12.0 * s;
         let app_y = (hf - ah) * 0.5 - 0.5 * s;
-        let fitted_app = fit_ellipsis(&self.active_app, app_font, FontKind::Bold, wf * 0.22);
+        let app_max_w = if notch_reserve > 0.0 {
+            (menu_max_x - app_x - 8.0 * s).max(40.0 * s).min(wf * 0.22)
+        } else {
+            wf * 0.22
+        };
+        let fitted_app = fit_ellipsis(&self.active_app, app_font, FontKind::Bold, app_max_w);
         let fitted_w = draw_bar_text(
             &mut pm,
             &fitted_app,
@@ -573,7 +604,6 @@ impl MenuBarState {
 
         // Left app submenus: File, Edit, View, Window, Help
         let mut menu_x = app_x + fitted_w + 16.0 * s;
-        let menu_max_x = wf * 0.62;
         let menu_font = 13.0 * s;
         let (_, mh) = measure("File", menu_font, FontKind::Medium);
         let menu_y = (hf - mh) * 0.5 - 0.5 * s;
@@ -692,33 +722,35 @@ impl MenuBarState {
                 let bx0 = rx - total_bw;
                 let hit_x0 = bx0 - 5.0 * s;
                 let hit_x1 = rx + 5.0 * s;
-                self.draw_item_pill(&mut pm, HitKind::Battery, hit_x0, hit_x1, hf);
-                draw_bar_text(
-                    &mut pm,
-                    &pct_str,
-                    bx0,
-                    (hf - ph) * 0.5 - 0.5 * s,
-                    pct_font,
-                    FontKind::Medium,
-                    fg_color,
-                    shadow_col,
-                );
-                draw_battery_ssaa(
-                    &mut pm,
-                    (bx0 + pw + 5.0 * s).round() as i32,
-                    ((hf - 14.0 * s) * 0.5).round() as i32,
-                    s,
-                    pct,
-                    self.battery_charging,
-                    fg_color,
-                    shadow_col,
-                );
-                self.hits.push(HitRect {
-                    kind: HitKind::Battery,
-                    x0: hit_x0,
-                    x1: hit_x1,
-                });
-                rx = bx0 - gap;
+                if hit_x0 >= right_min_x {
+                    self.draw_item_pill(&mut pm, HitKind::Battery, hit_x0, hit_x1, hf);
+                    draw_bar_text(
+                        &mut pm,
+                        &pct_str,
+                        bx0,
+                        (hf - ph) * 0.5 - 0.5 * s,
+                        pct_font,
+                        FontKind::Medium,
+                        fg_color,
+                        shadow_col,
+                    );
+                    draw_battery_ssaa(
+                        &mut pm,
+                        (bx0 + pw + 5.0 * s).round() as i32,
+                        ((hf - 14.0 * s) * 0.5).round() as i32,
+                        s,
+                        pct,
+                        self.battery_charging,
+                        fg_color,
+                        shadow_col,
+                    );
+                    self.hits.push(HitRect {
+                        kind: HitKind::Battery,
+                        x0: hit_x0,
+                        x1: hit_x1,
+                    });
+                    rx = bx0 - gap;
+                }
             }
         }
 
@@ -728,24 +760,26 @@ impl MenuBarState {
             let wx = rx - wifi_w;
             let wx0 = wx - 5.0 * s;
             let wx1 = rx + 5.0 * s;
-            self.draw_item_pill(&mut pm, HitKind::Wifi, wx0, wx1, hf);
-            let wifi_off = snap.wifi_available && !snap.wifi_on;
-            let wifi_col = if wifi_off { dimmed_text } else { fg_color };
-            draw_wifi_ssaa(
-                &mut pm,
-                wx.round() as i32,
-                ((hf - 15.0 * s) * 0.5).round() as i32,
-                s,
-                wifi_col,
-                wifi_off,
-                shadow_col,
-            );
-            self.hits.push(HitRect {
-                kind: HitKind::Wifi,
-                x0: wx0,
-                x1: wx1,
-            });
-            rx = wx - gap;
+            if wx0 >= right_min_x {
+                self.draw_item_pill(&mut pm, HitKind::Wifi, wx0, wx1, hf);
+                let wifi_off = snap.wifi_available && !snap.wifi_on;
+                let wifi_col = if wifi_off { dimmed_text } else { fg_color };
+                draw_wifi_ssaa(
+                    &mut pm,
+                    wx.round() as i32,
+                    ((hf - 15.0 * s) * 0.5).round() as i32,
+                    s,
+                    wifi_col,
+                    wifi_off,
+                    shadow_col,
+                );
+                self.hits.push(HitRect {
+                    kind: HitKind::Wifi,
+                    x0: wx0,
+                    x1: wx1,
+                });
+                rx = wx - gap;
+            }
         }
 
         // 6. Volume (17x15 dip 4x SSAA)
@@ -754,23 +788,25 @@ impl MenuBarState {
             let vx = rx - vol_w;
             let vx0 = vx - 5.0 * s;
             let vx1 = rx + 5.0 * s;
-            self.draw_item_pill(&mut pm, HitKind::Volume, vx0, vx1, hf);
-            draw_volume_ssaa(
-                &mut pm,
-                vx.round() as i32,
-                ((hf - 15.0 * s) * 0.5).round() as i32,
-                s,
-                snap.muted,
-                snap.volume,
-                fg_color,
-                shadow_col,
-            );
-            self.hits.push(HitRect {
-                kind: HitKind::Volume,
-                x0: vx0,
-                x1: vx1,
-            });
-            rx = vx - gap;
+            if vx0 >= right_min_x {
+                self.draw_item_pill(&mut pm, HitKind::Volume, vx0, vx1, hf);
+                draw_volume_ssaa(
+                    &mut pm,
+                    vx.round() as i32,
+                    ((hf - 15.0 * s) * 0.5).round() as i32,
+                    s,
+                    snap.muted,
+                    snap.volume,
+                    fg_color,
+                    shadow_col,
+                );
+                self.hits.push(HitRect {
+                    kind: HitKind::Volume,
+                    x0: vx0,
+                    x1: vx1,
+                });
+                rx = vx - gap;
+            }
         }
 
         // 7. Bluetooth (13x16 dip 4x SSAA)
@@ -779,7 +815,7 @@ impl MenuBarState {
             let btx = rx - bt_w;
             let btx0 = btx - 5.0 * s;
             let btx1 = rx + 5.0 * s;
-            if btx0 >= menu_max_x {
+            if btx0 >= right_min_x {
                 self.draw_item_pill(&mut pm, HitKind::Bluetooth, btx0, btx1, hf);
                 let bt_col = if snap.bt_on { fg_color } else { dimmed_text };
                 draw_bluetooth_ssaa(
@@ -816,7 +852,7 @@ impl MenuBarState {
             let px = rx - slot_w;
             let px0 = px - tray_pad;
             let px1 = rx + tray_pad;
-            if px0 < menu_max_x {
+            if px0 < right_min_x {
                 hit_collision = true;
                 break;
             }
@@ -906,7 +942,7 @@ impl MenuBarState {
                 let px = rx - content_w;
                 let px0 = px - plugin_pad;
                 let px1 = rx + plugin_pad;
-                if px0 < menu_max_x {
+                if px0 < right_min_x {
                     break;
                 }
                 self.draw_item_pill(&mut pm, HitKind::Plugin(idx), px0, px1, hf);
@@ -1486,6 +1522,14 @@ unsafe extern "system" fn menubar_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            let sx = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+            if crate::notch::contains_screen_point(sx, sy) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => {
             match wparam.0 {
@@ -1606,6 +1650,8 @@ unsafe extern "system" fn menubar_wndproc(
                 sysctrl::step_volume(if delta > 0 { 0.05 } else { -0.05 });
                 on_sysctrl_updated();
                 flyout::on_sysctrl_updated();
+                let (vol, muted, _) = sysctrl::read_volume();
+                crate::notch::trigger_hud_volume(vol, muted);
             }
             LRESULT(0)
         }
@@ -1866,5 +1912,36 @@ mod tests {
         assert_eq!(border, Some(light.border));
         assert_eq!(fg, light.text);
         assert!(shadow.is_none());
+    }
+
+    #[test]
+    fn compute_notch_bounds_zero_reserve_legacy() {
+        let (left, right) = compute_notch_bounds(1920.0, 1.0, 0.0);
+        assert!((left - 1920.0 * 0.62).abs() < 0.01);
+        assert!((right - 1920.0 * 0.62).abs() < 0.01);
+    }
+
+    #[test]
+    fn compute_notch_bounds_1920_at_dpi_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let reserve = (236.0 + 24.0) * scale;
+            let wf = 1920.0;
+            let (menu_max_x, right_min_x) = compute_notch_bounds(wf, scale, reserve);
+            let notch_left = (wf - reserve) * 0.5;
+            let notch_right = (wf + reserve) * 0.5;
+            assert!(menu_max_x <= notch_left - 8.0 * scale + 0.01, "scale={scale}");
+            assert!(menu_max_x <= wf * 0.62 + 0.01, "scale={scale}");
+            assert!(right_min_x >= notch_right + 8.0 * scale - 0.01, "scale={scale}");
+            assert!(right_min_x >= menu_max_x, "scale={scale}");
+            assert!(right_min_x <= wf, "scale={scale}");
+        }
+    }
+
+    #[test]
+    fn compute_notch_bounds_1920_at_125_pct_exact() {
+        let reserve = 260.0 * 1.25; // 325.0 px
+        let (menu_max_x, right_min_x) = compute_notch_bounds(1920.0, 1.25, reserve);
+        assert!((menu_max_x - 787.5).abs() < 0.01); // (1920-325)/2 - 10 = 797.5 - 10
+        assert!((right_min_x - 1132.5).abs() < 0.01); // (1920+325)/2 + 10 = 1122.5 + 10
     }
 }

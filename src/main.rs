@@ -18,6 +18,9 @@ mod launcher_ui;
 mod logger;
 mod menubar;
 mod msg;
+mod notch;
+mod notch_lyrics;
+mod notch_tools;
 mod plugins;
 mod runtime;
 mod spotlight;
@@ -35,15 +38,14 @@ mod watchdog;
 use crate::config::Config;
 use crate::msg::{
     HOTKEY_EMERGENCY_QUIT, TIMER_CONFIG_POLL, TIMER_DEMO, TIMER_FULLSCREEN_SYNC,
-    TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE, TIMER_UPDATE_CHECK,
-    WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME, WM_APP_INDEX_READY, WM_APP_OPEN_APPLE_MENU,
-    WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_QUIT, WM_APP_REFRESH_SYSTRAY,
-    WM_APP_RELOAD_CONFIG,
-    WM_APP_SHOW_ABOUT, WM_APP_SHOW_ABOUT_CANOPY, WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL,
-    WM_APP_SWITCHER_COMMIT,
-    WM_APP_SWITCHER_NEXT, WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED,
-    WM_APP_SWITCHER_SAME_APP_NEXT, WM_APP_PLUGINS_UPDATED, WM_APP_SYSCTRL_UPDATED,
-    WM_APP_SYSTRAY_UPDATED, WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
+    TIMER_NOTCH_VOL_HUD, TIMER_TASKBAR_GUARD, TIMER_TASKBAR_RESHOW, TIMER_TRACKER_COALESCE,
+    TIMER_TRIM_MEMORY, TIMER_UPDATE_CHECK, WM_APP_FOREGROUND_CHANGED, WM_APP_FRAME,
+    WM_APP_INDEX_READY, WM_APP_NOTCH_UPDATE, WM_APP_NOTCH_VOLUME_HUD, WM_APP_OPEN_APPLE_MENU,
+    WM_APP_OPEN_APP_SUBMENU, WM_APP_OPEN_MENUBAR_MENU, WM_APP_PLUGINS_UPDATED, WM_APP_QUIT,
+    WM_APP_REFRESH_SYSTRAY, WM_APP_RELOAD_CONFIG, WM_APP_SHOW_ABOUT, WM_APP_SHOW_ABOUT_CANOPY,
+    WM_APP_SHOW_FORCE_QUIT, WM_APP_SWITCHER_CANCEL, WM_APP_SWITCHER_COMMIT, WM_APP_SWITCHER_NEXT,
+    WM_APP_SWITCHER_PREV, WM_APP_SWITCHER_QUIT_SELECTED, WM_APP_SWITCHER_SAME_APP_NEXT,
+    WM_APP_SYSCTRL_UPDATED, WM_APP_SYSTRAY_UPDATED, WM_APP_TOGGLE_SPOTLIGHT, WM_APP_TRAY,
 };
 use crate::tray::TrayIcon;
 use std::cell::RefCell;
@@ -63,9 +65,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, MSG, SPI_SETDESKWALLPAPER, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_POPUP,
+    TranslateMessage, MSG, SPI_SETDESKWALLPAPER, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 const PBT_APMSUSPEND: usize = 4;
@@ -84,6 +86,7 @@ enum DemoMode {
     Wifi,
     Calendar,
     Battery,
+    Notch,
 }
 
 static DEMO_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -127,8 +130,17 @@ fn wait_for_pid_exit(pid: u32) {
     }
 }
 
-fn main() {
-    let raw_args: Vec<String> = std::env::args().collect();
+pub fn trim_working_set() {
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+        );
+    }
+}
+
+fn parse_cli_args(raw_args: &[String]) -> (Vec<String>, Option<u32>, bool) {
     let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut wait_pid: Option<u32> = None;
     let mut check_update_flag = false;
@@ -137,13 +149,14 @@ fn main() {
     while i < raw_args.len() {
         let a = raw_args[i].as_str();
         if a == "--wait-pid" {
-            if let Some(pid_str) = raw_args.get(i + 1) {
-                if let Ok(pid) = pid_str.parse::<u32>() {
-                    wait_pid = Some(pid);
-                }
+            if let Some(pid) = raw_args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                wait_pid = Some(pid);
                 i += 2;
-                continue;
+            } else {
+                // Missing or invalid PID: don't swallow the next flag.
+                i += 1;
             }
+            continue;
         } else if a == "--check-update" {
             check_update_flag = true;
             i += 1;
@@ -152,6 +165,13 @@ fn main() {
         args.push(raw_args[i].clone());
         i += 1;
     }
+
+    (args, wait_pid, check_update_flag)
+}
+
+fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let (args, wait_pid, check_update_flag) = parse_cli_args(&raw_args);
 
     if let Some(pid) = wait_pid {
         wait_for_pid_exit(pid);
@@ -192,6 +212,7 @@ fn main() {
                 Some("wifi") => DemoMode::Wifi,
                 Some("calendar") => DemoMode::Calendar,
                 Some("battery") => DemoMode::Battery,
+                Some("notch") => DemoMode::Notch,
                 _ => {
                     launcher_ui::run();
                     return;
@@ -227,6 +248,7 @@ fn run_shell(demo: DemoMode) {
             DemoMode::Wifi => 5,
             DemoMode::Calendar => 6,
             DemoMode::Battery => 7,
+            DemoMode::Notch => 8,
         },
         Ordering::Release,
     );
@@ -299,12 +321,20 @@ fn run_shell(demo: DemoMode) {
     }
 
     sysctrl::init(core_hwnd);
+    notch_lyrics::init(core_hwnd);
+    sysctrl::set_media_preferences(
+        cfg.notch.preferred_player.clone(),
+        cfg.notch.include_other_players,
+    );
 
     if let Err(e) = dock::init(&cfg) {
         log::error!("Failed to initialize dock: {e}");
     }
     if let Err(e) = menubar::init(&cfg, core_hwnd) {
         log::error!("Failed to initialize menu bar: {e}");
+    }
+    if let Err(e) = notch::init(&cfg, core_hwnd) {
+        log::error!("Failed to initialize notch: {e}");
     }
     sync_fullscreen_zorder();
     if let Err(e) = flyout::init(&cfg, core_hwnd) {
@@ -339,6 +369,9 @@ fn run_shell(demo: DemoMode) {
         }
     }
     frameclock::start(core_hwnd);
+    unsafe {
+        let _ = SetTimer(core_hwnd, TIMER_TRIM_MEMORY, 4_000, None);
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -356,6 +389,7 @@ fn run_shell(demo: DemoMode) {
     spotlight::destroy();
     switcher::destroy();
     plugins::shutdown();
+    notch::destroy();
     menubar::destroy();
     dock::destroy();
     forcequit::destroy();
@@ -432,6 +466,7 @@ unsafe extern "system" fn core_wndproc(
         }
         dock::reregister_appbar();
         menubar::reregister_appbar();
+        notch::ensure_above_menubar();
         sync_fullscreen_zorder();
         systray::on_explorer_restarted();
         return LRESULT(0);
@@ -485,8 +520,18 @@ unsafe extern "system" fn core_wndproc(
                         5 => flyout::show_demo(flyout::FlyoutKind::Wifi),
                         6 => flyout::show_demo(flyout::FlyoutKind::Calendar),
                         7 => flyout::show_demo(flyout::FlyoutKind::Battery),
+                        8 => notch::show_demo(),
                         _ => {}
                     }
+                }
+                TIMER_NOTCH_VOL_HUD => {
+                    let _ = KillTimer(hwnd, TIMER_NOTCH_VOL_HUD);
+                    let (vol, muted, _) = sysctrl::read_volume();
+                    notch::trigger_hud_volume(vol, muted);
+                }
+                TIMER_TRIM_MEMORY => {
+                    let _ = KillTimer(hwnd, TIMER_TRIM_MEMORY);
+                    trim_working_set();
                 }
                 TIMER_UPDATE_CHECK => {
                     let _ = SetTimer(hwnd, TIMER_UPDATE_CHECK, 3_600_000, None);
@@ -542,6 +587,7 @@ unsafe extern "system" fn core_wndproc(
         WM_APP_FOREGROUND_CHANGED => {
             menubar::on_foreground_changed();
             sync_fullscreen_zorder();
+            notch::ensure_above_menubar();
             LRESULT(0)
         }
         WM_APP_OPEN_APPLE_MENU => {
@@ -559,6 +605,15 @@ unsafe extern "system" fn core_wndproc(
         WM_APP_SYSCTRL_UPDATED => {
             menubar::on_sysctrl_updated();
             flyout::on_sysctrl_updated();
+            notch::on_sysctrl_updated();
+            LRESULT(0)
+        }
+        WM_APP_NOTCH_VOLUME_HUD => {
+            let _ = SetTimer(hwnd, TIMER_NOTCH_VOL_HUD, 40, None);
+            LRESULT(0)
+        }
+        WM_APP_NOTCH_UPDATE => {
+            notch::on_async_update();
             LRESULT(0)
         }
         WM_APP_SYSTRAY_UPDATED => {
@@ -572,6 +627,7 @@ unsafe extern "system" fn core_wndproc(
         WM_APP_PLUGINS_UPDATED => {
             menubar::refresh_plugins();
             flyout::refresh_plugins();
+            notch::on_plugins_updated();
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -609,6 +665,7 @@ unsafe extern "system" fn core_wndproc(
         WM_APP_INDEX_READY => {
             appindex::on_index_ready();
             spotlight::on_index_ready();
+            let _ = SetTimer(hwnd, TIMER_TRIM_MEMORY, 1_500, None);
             LRESULT(0)
         }
         WM_APP_SWITCHER_NEXT => {
@@ -637,8 +694,9 @@ unsafe extern "system" fn core_wndproc(
         }
         WM_APP_FRAME => {
             frameclock::mark_consumed();
-            let keep = dock::on_frame();
-            frameclock::set_animating(keep);
+            let keep_dock = dock::on_frame();
+            let keep_notch = notch::on_frame();
+            frameclock::set_animating(keep_dock || keep_notch);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -665,8 +723,13 @@ unsafe extern "system" fn core_wndproc(
                     }
                     dock::on_theme_changed();
                     menubar::on_theme_changed();
+                    notch::on_theme_changed();
                 }
             }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            notch::on_display_changed();
             LRESULT(0)
         }
         WM_APP_QUIT | WM_CLOSE => {
@@ -684,6 +747,8 @@ unsafe extern "system" fn core_wndproc(
             let _ = KillTimer(hwnd, TIMER_TASKBAR_RESHOW);
             let _ = KillTimer(hwnd, TIMER_TASKBAR_GUARD);
             let _ = KillTimer(hwnd, TIMER_FULLSCREEN_SYNC);
+            let _ = KillTimer(hwnd, TIMER_NOTCH_VOL_HUD);
+            let _ = KillTimer(hwnd, TIMER_TRIM_MEMORY);
             let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
             let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_QUIT);
             PostQuitMessage(0);
@@ -728,6 +793,10 @@ fn apply_new_config(new_cfg: Config) {
             taskbar::restore_taskbar_only();
         }
         theme::apply_win32_menu_theme(&cfg.theme);
+        sysctrl::set_media_preferences(
+            cfg.notch.preferred_player.clone(),
+            cfg.notch.include_other_players,
+        );
         dock::apply_config(&cfg);
         hooks::apply_config(&cfg);
         plugins::on_config_changed(&cfg);
@@ -737,6 +806,7 @@ fn apply_new_config(new_cfg: Config) {
         switcher::on_theme_changed(&cfg);
         if let Some(h) = core_hwnd {
             menubar::apply_config(&cfg, h);
+            notch::apply_config(&cfg, h);
             if !is_demo_mode() {
                 unsafe {
                     if cfg.updates.auto_check {
@@ -753,6 +823,7 @@ fn apply_new_config(new_cfg: Config) {
 fn sync_fullscreen_zorder() {
     let is_fs = tracker::is_primary_monitor_fullscreen();
     menubar::set_fullscreen_lowered(is_fs);
+    notch::set_fullscreen_lowered(is_fs);
     plugins::set_paused(is_fs);
     dock::set_fullscreen_lowered(is_fs);
 }
@@ -765,4 +836,37 @@ pub fn update_core_config(cfg: Config) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli_args;
+
+    fn strs(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_handles_valid_wait_pid() {
+        let (args, wait_pid, check_update) =
+            parse_cli_args(&strs(&["canopy.exe", "--wait-pid", "1234", "--shell"]));
+        assert_eq!(wait_pid, Some(1234));
+        assert_eq!(args, strs(&["canopy.exe", "--shell"]));
+        assert!(!check_update);
+    }
+
+    #[test]
+    fn parse_cli_args_does_not_swallow_next_flag_on_invalid_pid() {
+        let (args, wait_pid, _) =
+            parse_cli_args(&strs(&["canopy.exe", "--wait-pid", "--shell"]));
+        assert_eq!(wait_pid, None);
+        assert_eq!(args, strs(&["canopy.exe", "--shell"]));
+    }
+
+    #[test]
+    fn parse_cli_args_handles_missing_wait_pid() {
+        let (args, wait_pid, _) = parse_cli_args(&strs(&["canopy.exe", "--wait-pid"]));
+        assert_eq!(wait_pid, None);
+        assert_eq!(args, strs(&["canopy.exe"]));
+    }
 }
