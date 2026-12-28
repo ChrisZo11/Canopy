@@ -67,6 +67,10 @@ pub struct NotchConfig {
     pub include_other_players: bool,
     #[serde(default)]
     pub wallpaper_dir: String,
+    #[serde(default)]
+    pub pinned_plugin_id: String,
+    #[serde(default)]
+    pub lyrics_drawer_height: i32, // DIPs, 0 = default (114)
 }
 
 impl Default for NotchConfig {
@@ -85,6 +89,8 @@ impl Default for NotchConfig {
             preferred_player: String::new(),
             include_other_players: true,
             wallpaper_dir: String::new(),
+            pinned_plugin_id: String::new(),
+            lyrics_drawer_height: 0,
         }
     }
 }
@@ -422,6 +428,27 @@ pub fn config_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
+fn sanitize(cfg: &mut Config) {
+    cfg.dock.magnify = if cfg.dock.magnify.is_finite() {
+        cfg.dock.magnify.clamp(1.0, 3.0)
+    } else {
+        DockConfig::default().magnify
+    };
+    cfg.dock.icon_size = cfg.dock.icon_size.clamp(24, 128);
+    cfg.menu_bar.height = cfg.menu_bar.height.clamp(20, 64);
+    cfg.notch.width = cfg.notch.width.clamp(130, 320);
+    cfg.notch.height = if cfg.notch.height <= 0 {
+        0
+    } else {
+        cfg.notch.height.clamp(24, 48)
+    };
+    cfg.notch.lyrics_drawer_height = if cfg.notch.lyrics_drawer_height <= 0 {
+        0
+    } else {
+        cfg.notch.lyrics_drawer_height.clamp(114, 420)
+    };
+}
+
 pub fn load_or_create() -> Config {
     let path = config_path();
     if let Some(parent) = path.parent() {
@@ -447,7 +474,7 @@ pub fn load_or_create() -> Config {
         return cfg;
     }
 
-    let cfg = match fs::read_to_string(&path) {
+    let mut cfg = match fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Config>(&text) {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -460,6 +487,7 @@ pub fn load_or_create() -> Config {
             Config::default()
         }
     };
+    sanitize(&mut cfg);
 
     if let Ok(meta) = fs::metadata(&path) {
         if let Ok(mtime) = meta.modified() {
@@ -477,7 +505,15 @@ pub fn save(cfg: &Config) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())?;
+    let tmp_path = path.with_file_name(format!("config.json.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
     if let Ok(meta) = fs::metadata(&path) {
         if let Ok(mtime) = meta.modified() {
             if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
@@ -488,20 +524,35 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Read-modify-write config.json so callers do not clobber unrelated changes on disk.
+pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, String> {
+    let mut cfg = load_or_create();
+    f(&mut cfg);
+    sanitize(&mut cfg);
+    save(&cfg)?;
+    Ok(cfg)
+}
+
 /// Returns `Some(Config)` if config.json has a newer mtime than our last load/save.
 pub fn poll_reload() -> Option<Config> {
     let path = config_path();
     let mtime = fs::metadata(&path).ok()?.modified().ok()?;
-    let mut guard = LAST_KNOWN_MTIME.lock().ok()?;
-    if *guard == Some(mtime) {
-        return None;
+    {
+        let guard = LAST_KNOWN_MTIME.lock().ok()?;
+        if *guard == Some(mtime) {
+            return None;
+        }
     }
-    *guard = Some(mtime);
-    drop(guard);
 
     let text = fs::read_to_string(&path).ok()?;
     match serde_json::from_str::<Config>(&text) {
-        Ok(cfg) => Some(cfg),
+        Ok(mut cfg) => {
+            sanitize(&mut cfg);
+            if let Ok(mut guard) = LAST_KNOWN_MTIME.lock() {
+                *guard = Some(mtime);
+            }
+            Some(cfg)
+        }
         Err(e) => {
             log::warn!("Hot reload skipped due to parse error: {e}");
             None
@@ -672,6 +723,8 @@ mod tests {
         assert!(def.show_lyrics);
         assert!(def.preferred_player.is_empty());
         assert!(def.include_other_players);
+        assert!(def.pinned_plugin_id.is_empty());
+        assert_eq!(def.lyrics_drawer_height, 0);
 
         let empty: Config = serde_json::from_str("{}").expect("empty config should parse");
         assert_eq!(empty.notch, def);
@@ -712,6 +765,16 @@ mod tests {
         assert!(legacy_notch.notch.show_lyrics);
         assert!(legacy_notch.notch.preferred_player.is_empty());
         assert!(legacy_notch.notch.include_other_players);
+        assert!(legacy_notch.notch.pinned_plugin_id.is_empty());
+
+        let pinned: Config = serde_json::from_str(r#"{"notch":{"pinnedPluginId":"ai-usage"}}"#)
+            .expect("pinned plugin id should parse");
+        assert_eq!(pinned.notch.pinned_plugin_id, "ai-usage");
+        assert_eq!(pinned.notch.lyrics_drawer_height, 0);
+
+        let resized: Config = serde_json::from_str(r#"{"notch":{"lyricsDrawerHeight":240}}"#)
+            .expect("lyrics drawer height should parse");
+        assert_eq!(resized.notch.lyrics_drawer_height, 240);
     }
 
     #[test]
@@ -739,6 +802,8 @@ mod tests {
                     preferred_player: "Spotify".to_string(),
                     include_other_players: false,
                     wallpaper_dir: r"C:\Walls".to_string(),
+                    pinned_plugin_id: "ai-usage".to_string(),
+                    lyrics_drawer_height: 220,
                 },
                 ..Config::default()
             };
@@ -747,5 +812,50 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize config with notch");
             assert_eq!(back.notch, cfg.notch);
         }
+    }
+
+    #[test]
+    fn sanitize_clamps_extreme_and_non_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.dock.magnify = bad;
+            sanitize(&mut cfg);
+            assert_eq!(cfg.dock.magnify, DockConfig::default().magnify);
+        }
+
+        let mut cfg = Config::default();
+        cfg.dock.magnify = 9.0;
+        cfg.dock.icon_size = 999;
+        cfg.menu_bar.height = 5;
+        cfg.notch.width = 1000;
+        cfg.notch.height = 10;
+        cfg.notch.lyrics_drawer_height = 50;
+        sanitize(&mut cfg);
+        assert_eq!(cfg.dock.magnify, 3.0);
+        assert_eq!(cfg.dock.icon_size, 128);
+        assert_eq!(cfg.menu_bar.height, 20);
+        assert_eq!(cfg.notch.width, 320);
+        assert_eq!(cfg.notch.height, 24);
+        assert_eq!(cfg.notch.lyrics_drawer_height, 114);
+
+        cfg.dock.magnify = 0.2;
+        cfg.dock.icon_size = 4;
+        cfg.menu_bar.height = 200;
+        cfg.notch.width = 10;
+        cfg.notch.height = -5;
+        cfg.notch.lyrics_drawer_height = -1;
+        sanitize(&mut cfg);
+        assert_eq!(cfg.dock.magnify, 1.0);
+        assert_eq!(cfg.dock.icon_size, 24);
+        assert_eq!(cfg.menu_bar.height, 64);
+        assert_eq!(cfg.notch.width, 130);
+        assert_eq!(cfg.notch.height, 0);
+        assert_eq!(cfg.notch.lyrics_drawer_height, 0);
+
+        cfg.notch.height = 99;
+        cfg.notch.lyrics_drawer_height = 999;
+        sanitize(&mut cfg);
+        assert_eq!(cfg.notch.height, 48);
+        assert_eq!(cfg.notch.lyrics_drawer_height, 420);
     }
 }

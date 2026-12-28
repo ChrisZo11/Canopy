@@ -344,7 +344,7 @@ function Do-Apply {
             }
             $pattern = '(?s)# >>> (Canopy|MacShell) >>>.*?# <<< \1 <<<'
             if ($existing -match $pattern) {
-                $updated = [regex]::Replace($existing, $pattern, $block)
+                $updated = [regex]::Replace($existing, $pattern, $block.Replace('$', '$$'))
             } elseif ($existing.Trim().Length -gt 0) {
                 $updated = $existing.TrimEnd() + "`r`n`r`n" + $block + "`r`n"
             } else {
@@ -411,6 +411,7 @@ function Do-Undo {
     $hadCursorChange = $false
     $hadWallpaperChange = $false
     $restoredWallpaper = ""
+    $skippedHklm = $false
 
     # Reverse order so created keys are cleaned up properly
     for ($i = $manifest.Count - 1; $i -ge 0; $i--) {
@@ -448,6 +449,7 @@ function Do-Undo {
 
         if ($item.path -like "HKLM:*" -and -not (Test-IsAdmin)) {
             Write-Warning "Skipping HKLM undo for $($item.path)\$($item.name) (not elevated)."
+            $skippedHklm = $true
             continue
         }
 
@@ -482,8 +484,12 @@ function Do-Undo {
     if (-not $DryRun) {
         if ($hadCursorChange) { Invoke-SpiSetCursors }
         if ($hadWallpaperChange -and $restoredWallpaper) { Invoke-SpiSetWallpaper $restoredWallpaper }
-        Remove-Item -Path $UndoPath -Force -ErrorAction SilentlyContinue
-        Write-Host "Undo complete; removed $UndoPath"
+        if ($skippedHklm) {
+            Write-Warning "Some HKLM entries were skipped; keeping $UndoPath for an elevated retry."
+        } else {
+            Remove-Item -Path $UndoPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Undo complete; removed $UndoPath"
+        }
     }
 
     if ($RestartExplorer) {

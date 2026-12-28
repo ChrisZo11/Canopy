@@ -1,4 +1,5 @@
 use crate::activate;
+use crate::browser_profiles::{self, DockProfileResolution};
 use crate::config::Config;
 use crate::gfx::icons;
 use crate::gfx::layered::{primary_monitor_info, LayeredWindow};
@@ -21,13 +22,71 @@ const TIMER_SHOW_PANEL: usize = 20;
 const TIMER_SAFETY: usize = 21;
 const TIMER_DEMO_HIDE: usize = 22;
 
+struct SwitcherEntry {
+    app: AppGroup,
+    profile: Option<DockProfileResolution>,
+    key: String,
+    label: String,
+}
+
+fn build_entries(raw: Vec<(AppGroup, Option<DockProfileResolution>)>) -> Vec<SwitcherEntry> {
+    let mut out: Vec<SwitcherEntry> = Vec::new();
+    for (app, profile) in raw {
+        if let Some(ref prof) = profile {
+            if let Some(existing) = out.iter_mut().find(|e| {
+                e.profile
+                    .as_ref()
+                    .is_some_and(|ep| ep.spec.matches(&prof.spec))
+            }) {
+                for hwnd in app.windows {
+                    if !existing.app.windows.contains(&hwnd) {
+                        existing.app.windows.push(hwnd);
+                    }
+                }
+                continue;
+            }
+        }
+        let show_prof = profile.as_ref().is_some_and(|p| p.show_profile_identity);
+        let key = if show_prof {
+            profile
+                .as_ref()
+                .unwrap()
+                .spec
+                .encode()
+                .to_ascii_lowercase()
+        } else {
+            app.key.clone()
+        };
+        let label = if show_prof {
+            profile.as_ref().unwrap().tooltip_label.clone()
+        } else {
+            app.name.clone()
+        };
+        out.push(SwitcherEntry {
+            app,
+            profile,
+            key,
+            label,
+        });
+    }
+    out
+}
+
+fn snapshot_entries() -> Vec<SwitcherEntry> {
+    let mut raw = Vec::new();
+    for app in tracker::snapshot() {
+        raw.extend(browser_profiles::resolve_running_group_profiles(&app));
+    }
+    build_entries(raw)
+}
+
 struct SwitcherState {
     win: LayeredWindow,
     cfg: Config,
     palette: Palette,
     active: bool,
     visible: bool,
-    apps: Vec<AppGroup>,
+    apps: Vec<SwitcherEntry>,
     selected: usize,
     scale: f32,
     mon_left: i32,
@@ -95,7 +154,7 @@ fn step(delta: isize) {
         };
         let st = guard.as_mut()?;
         if !st.active {
-            st.apps = tracker::snapshot();
+            st.apps = snapshot_entries();
             if st.apps.is_empty() {
                 hooks::clear_switcher_active();
                 return None;
@@ -151,7 +210,7 @@ pub fn commit() {
         let top_win = st
             .apps
             .get(st.selected)
-            .and_then(|a| a.windows.first().copied());
+            .and_then(|e| e.app.windows.first().copied());
         st.apps.clear();
         st.win.release_surface();
         Some((st.win.hwnd, was_visible, top_win))
@@ -213,7 +272,7 @@ pub fn quit_selected() {
         if !st.active || st.apps.is_empty() {
             return Vec::new();
         }
-        let app = st.apps.remove(st.selected);
+        let entry = st.apps.remove(st.selected);
         if st.apps.is_empty() {
             st.active = false;
             st.visible = false;
@@ -230,7 +289,7 @@ pub fn quit_selected() {
                 st.render_and_present();
             }
         }
-        app.windows
+        entry.app.windows
     });
 
     for w in windows_to_close {
@@ -260,7 +319,7 @@ pub fn on_windows_changed() {
             if let Some(st) = guard.as_mut() {
                 if st.active && st.visible {
                     let selected_key = st.apps.get(st.selected).map(|a| a.key.clone());
-                    let new_apps = tracker::snapshot();
+                    let new_apps = snapshot_entries();
                     if new_apps.is_empty() {
                         st.active = false;
                         st.visible = false;
@@ -284,12 +343,12 @@ pub fn on_windows_changed() {
 
 pub fn same_app_next() {
     let fg = unsafe { GetForegroundWindow() };
-    let apps = tracker::snapshot();
-    for app in apps {
-        if app.windows.contains(&fg) && app.windows.len() > 1 {
+    let apps = snapshot_entries();
+    for entry in apps {
+        if entry.app.windows.contains(&fg) && entry.app.windows.len() > 1 {
             // EnumWindows Z-order puts current foreground first; pick next window (or wrap).
-            let pos = app.windows.iter().position(|&w| w == fg).unwrap_or(0);
-            let next_w = app.windows[(pos + 1) % app.windows.len()];
+            let pos = entry.app.windows.iter().position(|&w| w == fg).unwrap_or(0);
+            let next_w = entry.app.windows[(pos + 1) % entry.app.windows.len()];
             activate::activate(next_w);
             return;
         }
@@ -303,7 +362,7 @@ pub fn show_demo() {
             return None;
         };
         let st = guard.as_mut()?;
-        st.apps = tracker::snapshot();
+        st.apps = snapshot_entries();
         if st.apps.is_empty() {
             return None;
         }
@@ -394,7 +453,7 @@ impl SwitcherState {
         let mut x = pad_x;
         let y = pad_top;
         for idx in start..end {
-            let app = &self.apps[idx];
+            let entry = &self.apps[idx];
             if idx == self.selected {
                 let hl_pad = 7.0 * scale;
                 if let Some(hl) = rounded_rect(
@@ -409,12 +468,28 @@ impl SwitcherState {
                 }
             }
 
-            let icon_path = app
-                .aumid
-                .as_ref()
-                .map(|a| format!(r"shell:AppsFolder\{a}"))
-                .unwrap_or_else(|| app.exe.clone());
-            let icon_pm = icons::get_icon(&icon_path, &app.name);
+            let icon_pm = if let Some(prof) =
+                entry.profile.as_ref().filter(|p| p.show_profile_identity)
+            {
+                browser_profiles::get_badged_icon_rc(
+                    &prof.spec.exe,
+                    &prof.browser_name,
+                    self.cfg.dock.custom_icon_for(&prof.spec.exe),
+                    &prof.badge,
+                )
+            } else {
+                let icon_path = if let Some(prof) = &entry.profile {
+                    prof.spec.exe.clone()
+                } else {
+                    entry
+                        .app
+                        .aumid
+                        .as_ref()
+                        .map(|a| format!(r"shell:AppsFolder\{a}"))
+                        .unwrap_or_else(|| entry.app.exe.clone())
+                };
+                icons::get_icon_with_fallback_rc(&icon_path, &entry.app.exe, &entry.label)
+            };
             let sx = icon_sz / icon_pm.width() as f32;
             let sy = icon_sz / icon_pm.height() as f32;
             let paint = PixmapPaint {
@@ -425,7 +500,7 @@ impl SwitcherState {
             pm.draw_pixmap(
                 0,
                 0,
-                icon_pm.as_ref(),
+                (*icon_pm).as_ref(),
                 &paint,
                 Transform::from_scale(sx, sy).post_translate(x, y),
                 None,
@@ -433,9 +508,9 @@ impl SwitcherState {
             x += icon_sz + gap;
         }
 
-        if let Some(sel_app) = self.apps.get(self.selected) {
+        if let Some(sel) = self.apps.get(self.selected) {
             let font_px = 13.0 * scale;
-            let label = fit_ellipsis(&sel_app.name, font_px, FontKind::Bold, wf - 32.0 * scale);
+            let label = fit_ellipsis(&sel.label, font_px, FontKind::Bold, wf - 32.0 * scale);
             let (tw, _) = measure(&label, font_px, FontKind::Bold);
             draw_text(
                 &mut pm,
@@ -498,5 +573,73 @@ unsafe extern "system" fn switcher_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_profiles::{BrowserEngine, ProfileBadgeSpec, ProfileKind, ProfilePinSpec};
+
+    #[test]
+    fn build_entries_merges_profiles_and_sets_profile_labels() {
+        let exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let make_app = |key: &str, raw_hwnds: &[isize]| AppGroup {
+            key: key.into(),
+            aumid: Some(key.into()),
+            exe: exe.into(),
+            name: "Google Chrome".into(),
+            windows: raw_hwnds
+                .iter()
+                .map(|&h| HWND(h as *mut core::ffi::c_void))
+                .collect(),
+            relaunch_command: None,
+            relaunch_display_name: None,
+            relaunch_icon: None,
+        };
+        let make_prof = |id: &str, name: &str, show: bool| DockProfileResolution {
+            spec: ProfilePinSpec {
+                engine: BrowserEngine::Chromium,
+                exe: exe.into(),
+                profile_id: id.into(),
+                user_data_dir: None,
+                kind: ProfileKind::Regular,
+            },
+            browser_name: "Google Chrome".into(),
+            profile_name: name.into(),
+            show_profile_identity: show,
+            badge: ProfileBadgeSpec {
+                kind: ProfileKind::Regular,
+                display_name: name.into(),
+                avatar_path: None,
+                avatar_mtime: 0,
+                color_rgba: [10, 132, 255, 255],
+            },
+            tooltip_label: format!("Google Chrome — {name}"),
+        };
+
+        let entries = build_entries(vec![
+            (
+                make_app("chrome.default", &[1, 2]),
+                Some(make_prof("Default", "ChrisZo", true)),
+            ),
+            (
+                make_app("chrome.exe", &[2, 3]),
+                Some(make_prof("Default", "ChrisZo", true)),
+            ),
+            (
+                make_app("chrome.profile1", &[4]),
+                Some(make_prof("Profile 1", "Work", true)),
+            ),
+            (make_app("chrome.picker", &[5]), None),
+        ]);
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label, "Google Chrome — ChrisZo");
+        let raw0: Vec<isize> = entries[0].app.windows.iter().map(|h| h.0 as isize).collect();
+        assert_eq!(raw0, vec![1, 2, 3]);
+        assert_eq!(entries[1].label, "Google Chrome — Work");
+        assert_ne!(entries[0].key, entries[1].key);
+        assert_eq!(entries[2].label, "Google Chrome");
     }
 }

@@ -183,12 +183,16 @@ unsafe fn confirm(parent: HWND, text: PCWSTR, title: PCWSTR) -> bool {
 }
 
 fn run_shutdown(args: &[&str]) {
-    if let Err(e) = Command::new("shutdown.exe")
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let shutdown_exe = PathBuf::from(system_root)
+        .join("System32")
+        .join("shutdown.exe");
+    if let Err(e) = Command::new(&shutdown_exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
     {
-        log::warn!("Failed to launch shutdown.exe: {e}");
+        log::warn!("Failed to launch {}: {e}", shutdown_exe.display());
     }
 }
 

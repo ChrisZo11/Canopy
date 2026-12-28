@@ -96,7 +96,7 @@ pub fn install(core_hwnd: HWND, cfg: &Config) {
                     }
                 };
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -286,7 +286,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 post_core(WM_APP_SWITCHER_CANCEL);
                 return LRESULT(1);
             }
-            if vk == b'Q' as u16 {
+            if vk == b'Q' as u16 && !ctrl_down() && !shift_down() && !win_down() {
                 post_core(WM_APP_SWITCHER_QUIT_SELECTED);
                 return LRESULT(1);
             }

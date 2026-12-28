@@ -179,6 +179,9 @@ pub fn open_or_focus_launcher_for_update() {
 // ---------------------------------------------------------------------------
 
 pub fn friendly_pin_label(entry: &str) -> String {
+    if let Some(lbl) = crate::browser_profiles::pinned_profile_label(entry) {
+        return lbl;
+    }
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         return "Application".to_string();
@@ -217,6 +220,9 @@ pub fn friendly_pin_label(entry: &str) -> String {
 }
 
 pub fn friendly_pin_subtitle(entry: &str) -> String {
+    if let Some(sub) = crate::browser_profiles::pinned_profile_subtitle(entry) {
+        return sub;
+    }
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         return "Application".to_string();
@@ -3210,8 +3216,25 @@ impl LauncherState {
                     icon_px
                 );
                 if !ctx.pin_icon_cache.contains_key(&cache_key) {
+                    let resolved_prof = crate::browser_profiles::resolve_pinned_profile(entry);
                     let icon_src = if let Some(ref c) = custom_icon {
-                        get_custom_icon(c, entry, &label)
+                        let fallback = resolved_prof
+                            .as_ref()
+                            .map(|p| p.spec.exe.as_str())
+                            .unwrap_or(entry.as_str());
+                        get_custom_icon(c, fallback, &label)
+                    } else if let Some(prof) = resolved_prof {
+                        if prof.show_profile_identity {
+                            (*crate::browser_profiles::get_badged_icon_rc(
+                                &prof.spec.exe,
+                                &prof.browser_name,
+                                self.cfg.dock.custom_icon_for(&prof.spec.exe),
+                                &prof.badge,
+                            ))
+                            .clone()
+                        } else {
+                            get_icon(&prof.spec.exe, &label)
+                        }
                     } else {
                         get_icon(entry, &label)
                     };
@@ -6451,9 +6474,24 @@ mod tests {
             "Windows Settings"
         );
         assert_eq!(
-            friendly_pin_label(r"C:\Users\chris\Desktop\MyApp.lnk"),
+            friendly_pin_label(r"C:\Users\me\Desktop\MyApp.lnk"),
             "MyApp"
         );
+    }
+
+    #[test]
+    fn friendly_pin_formats_browser_profile_entries() {
+        let cr = r"canopy-profile:chromium|C:\Apps\Helium\helium.exe|Profile 1";
+        assert_eq!(friendly_pin_label(cr), "Helium — Profile 1");
+        assert_eq!(friendly_pin_subtitle(cr), "Chromium Profile · Profile 1");
+
+        let gk = r"canopy-profile:gecko|C:\Apps\Zen\zen.exe|name:Work";
+        assert_eq!(friendly_pin_label(gk), "Zen — Work");
+        assert_eq!(friendly_pin_subtitle(gk), "Gecko Profile · Work");
+
+        let guest = r"canopy-profile:chromium|C:\Apps\Helium\helium.exe|__guest__";
+        assert_eq!(friendly_pin_label(guest), "Helium — Guest");
+        assert_eq!(friendly_pin_subtitle(guest), "Chromium Profile · Guest");
     }
 
     #[test]
@@ -6474,7 +6512,7 @@ mod tests {
         );
         assert_eq!(
             friendly_pin_subtitle(
-                r"C:\Users\chris\AppData\Local\Programs\SomeVeryLongFolder\Spotify\Spotify.exe"
+                r"C:\Users\me\AppData\Local\Programs\SomeVeryLongFolder\Spotify\Spotify.exe"
             ),
             r"C:\…\Spotify\Spotify.exe"
         );

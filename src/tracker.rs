@@ -39,10 +39,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
+// PKEY_AppUserModel_RelaunchCommand: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 2
+const PKEY_APPUSERMODEL_RELAUNCH_COMMAND: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 2,
+};
+// PKEY_AppUserModel_RelaunchIconResource: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 3
+const PKEY_APPUSERMODEL_RELAUNCH_ICON: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 3,
+};
+// PKEY_AppUserModel_RelaunchDisplayNameResource: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 4
+const PKEY_APPUSERMODEL_RELAUNCH_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 4,
+};
 // PKEY_AppUserModel_ID: {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
@@ -56,6 +71,9 @@ pub struct AppGroup {
     pub exe: String,
     pub name: String,
     pub windows: Vec<HWND>,
+    pub relaunch_command: Option<String>,
+    pub relaunch_display_name: Option<String>,
+    pub relaunch_icon: Option<String>,
 }
 
 #[derive(Clone)]
@@ -65,6 +83,9 @@ struct StoredAppGroup {
     exe: String,
     name: String,
     windows: Vec<isize>,
+    relaunch_command: Option<String>,
+    relaunch_display_name: Option<String>,
+    relaunch_icon: Option<String>,
 }
 
 static FG_FULLSCREEN: AtomicBool = AtomicBool::new(false);
@@ -296,6 +317,9 @@ pub fn snapshot() -> Vec<AppGroup> {
                         .iter()
                         .map(|&raw| HWND(raw as *mut core::ffi::c_void))
                         .collect(),
+                    relaunch_command: s.relaunch_command.clone(),
+                    relaunch_display_name: s.relaunch_display_name.clone(),
+                    relaunch_icon: s.relaunch_icon.clone(),
                 })
                 .collect()
         })
@@ -315,7 +339,9 @@ pub fn rebuild() {
     let mut key_to_idx: HashMap<String, usize> = HashMap::new();
 
     for hwnd in raw_windows {
-        let aumid = get_window_aumid(hwnd);
+        let (prop_aumid, relaunch_command, relaunch_icon, relaunch_display_name) =
+            get_window_app_model_props(hwnd);
+        let aumid = prop_aumid.or_else(|| get_process_aumid(hwnd));
         let exe = get_window_exe(hwnd).unwrap_or_default();
         if aumid.is_none() && exe.is_empty() {
             continue;
@@ -327,6 +353,15 @@ pub fn rebuild() {
 
         if let Some(&idx) = key_to_idx.get(&key) {
             groups[idx].windows.push(hwnd.0 as isize);
+            if groups[idx].relaunch_command.is_none() {
+                groups[idx].relaunch_command = relaunch_command;
+            }
+            if groups[idx].relaunch_display_name.is_none() {
+                groups[idx].relaunch_display_name = relaunch_display_name;
+            }
+            if groups[idx].relaunch_icon.is_none() {
+                groups[idx].relaunch_icon = relaunch_icon;
+            }
         } else {
             let name = resolve_display_name(&key, aumid.as_deref(), &exe);
             let idx = groups.len();
@@ -337,6 +372,9 @@ pub fn rebuild() {
                 exe,
                 name,
                 windows: vec![hwnd.0 as isize],
+                relaunch_command,
+                relaunch_display_name,
+                relaunch_icon,
             });
         }
     }
@@ -396,6 +434,13 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     BOOL(1)
 }
 
+pub(crate) fn is_excluded_window_ex_style(ex_style: u32) -> bool {
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+        return true;
+    }
+    (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0
+}
+
 unsafe fn is_app_window(hwnd: HWND) -> bool {
     if !IsWindowVisible(hwnd).as_bool() {
         return false;
@@ -408,13 +453,17 @@ unsafe fn is_app_window(hwnd: HWND) -> bool {
     }
 
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+    if is_excluded_window_ex_style(ex_style) {
         return false;
     }
 
-    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-        if !owner.is_invalid() && IsWindowVisible(owner).as_bool() {
-            return false;
+    if (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.is_invalid()
+                && (IsWindowVisible(owner).as_bool() || IsIconic(owner).as_bool())
+            {
+                return false;
+            }
         }
     }
 
@@ -461,16 +510,16 @@ unsafe fn get_class_name(hwnd: HWND) -> String {
 }
 
 fn get_window_aumid(hwnd: HWND) -> Option<String> {
-    if let Some(aumid) = get_window_prop_aumid(hwnd) {
-        return Some(aumid);
+    let (aumid, _, _, _) = get_window_app_model_props(hwnd);
+    if aumid.is_some() {
+        return aumid;
     }
     get_process_aumid(hwnd)
 }
 
-fn get_window_prop_aumid(hwnd: HWND) -> Option<String> {
+fn read_prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
-        let pv = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
+        let pv = store.GetValue(key).ok()?;
         let pwstr = PropVariantToStringAlloc(&pv).ok()?;
         if pwstr.is_null() {
             return None;
@@ -478,6 +527,27 @@ fn get_window_prop_aumid(hwnd: HWND) -> Option<String> {
         let s = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
         s.filter(|v| !v.is_empty())
+    }
+}
+
+fn get_window_app_model_props(
+    hwnd: HWND,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) else {
+            return (None, None, None, None);
+        };
+        (
+            read_prop_string(&store, &PKEY_APPUSERMODEL_ID),
+            read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_COMMAND),
+            read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_ICON),
+            read_prop_string(&store, &PKEY_APPUSERMODEL_RELAUNCH_DISPLAY_NAME),
+        )
     }
 }
 
@@ -568,7 +638,7 @@ fn apps_folder_display_name(aumid: &str) -> Option<String> {
     }
 }
 
-fn exe_file_description(exe: &str) -> Option<String> {
+pub(crate) fn exe_file_description(exe: &str) -> Option<String> {
     if exe.is_empty() {
         return None;
     }
@@ -674,5 +744,17 @@ mod tests {
         assert!(!rect_covers_monitor(r(1920, 0, 3840, 1080), mon));
         // Normal windowed rect
         assert!(!rect_covers_monitor(r(120, 80, 1400, 900), mon));
+    }
+
+    #[test]
+    fn excluded_window_ex_style_filters_transient_popups() {
+        assert!(!is_excluded_window_ex_style(0));
+        assert!(!is_excluded_window_ex_style(WS_EX_APPWINDOW.0));
+        assert!(is_excluded_window_ex_style(WS_EX_TOOLWINDOW.0));
+        assert!(is_excluded_window_ex_style(WS_EX_NOACTIVATE.0));
+        assert!(is_excluded_window_ex_style(WS_EX_TRANSPARENT.0));
+        assert!(!is_excluded_window_ex_style(
+            WS_EX_TRANSPARENT.0 | WS_EX_APPWINDOW.0
+        ));
     }
 }

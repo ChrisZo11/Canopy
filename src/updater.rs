@@ -12,16 +12,18 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{FreeLibrary, HANDLE, HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
@@ -326,7 +328,9 @@ pub fn show_check_result_dialog(owner: HWND, status: &UpdateStatus) -> bool {
 
     // Load TaskDialog dynamically so test binaries without the ComCtl32 v6 manifest still launch.
     let task_dialog_result = unsafe {
-        LoadLibraryW(w!("comctl32.dll")).ok().and_then(|hmod| {
+        LoadLibraryExW(w!("comctl32.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .ok()
+            .and_then(|hmod| {
             let proc = GetProcAddress(hmod, s!("TaskDialog"));
             let res = proc.map(|func| {
                 let td: TaskDialogFn = std::mem::transmute(func);
@@ -422,32 +426,40 @@ fn download_and_apply_blocking(
         return;
     }
 
-    if let Some(ref cs_url) = rel.checksums_url {
-        let cs_bytes = match http_get_bytes(cs_url, MAX_API_BYTES, |_, _| {}) {
-            Ok(b) => b,
-            Err(e) => {
-                set_status(UpdateStatus::Error(format!(
-                    "Failed to download SHA256SUMS.txt: {}",
-                    e.into_message()
-                )));
-                return;
-            }
-        };
-        let cs_text = String::from_utf8_lossy(&cs_bytes);
-        if let Some(expected_hash) = parse_sha256sums(&cs_text, "canopy.exe") {
-            let actual_hash = sha256_hex(&exe_bytes);
-            if actual_hash != expected_hash {
-                log::error!(
-                    "SHA-256 mismatch for canopy.exe: expected {expected_hash}, got {actual_hash}"
-                );
-                set_status(UpdateStatus::Error(
-                    "SHA-256 checksum mismatch — update aborted".to_string(),
-                ));
-                return;
-            }
-            log::info!("Verified SHA-256 checksum for v{version}: {actual_hash}");
+    let Some(ref cs_url) = rel.checksums_url else {
+        set_status(UpdateStatus::Error(
+            "Release is missing SHA256SUMS.txt — update aborted".to_string(),
+        ));
+        return;
+    };
+    let cs_bytes = match http_get_bytes(cs_url, MAX_API_BYTES, |_, _| {}) {
+        Ok(b) => b,
+        Err(e) => {
+            set_status(UpdateStatus::Error(format!(
+                "Failed to download SHA256SUMS.txt: {}",
+                e.into_message()
+            )));
+            return;
         }
+    };
+    let cs_text = String::from_utf8_lossy(&cs_bytes);
+    let Some(expected_hash) = parse_sha256sums(&cs_text, "canopy.exe") else {
+        set_status(UpdateStatus::Error(
+            "SHA256SUMS.txt is missing an entry for canopy.exe — update aborted".to_string(),
+        ));
+        return;
+    };
+    let actual_hash = sha256_hex(&exe_bytes);
+    if actual_hash != expected_hash {
+        log::error!(
+            "SHA-256 mismatch for canopy.exe: expected {expected_hash}, got {actual_hash}"
+        );
+        set_status(UpdateStatus::Error(
+            "SHA-256 checksum mismatch — update aborted".to_string(),
+        ));
+        return;
     }
+    log::info!("Verified SHA-256 checksum for v{version}: {actual_hash}");
 
     let updates_dir = config::app_data_dir().join("updates");
     if let Err(e) = fs::create_dir_all(&updates_dir) {
@@ -715,7 +727,7 @@ where
         }
         let req = WinHttpHandle(req_ptr);
 
-        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = WinHttpSetOption(
             Some(req.0 as *const c_void),
             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -881,8 +893,9 @@ pub fn parse_sha256sums(text: &str, target_filename: &str) -> Option<String> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -1105,6 +1118,20 @@ ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *canopy.exe\n";
             Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string())
         );
         assert_eq!(parse_sha256sums(sample, "missing.exe"), None);
+    }
+
+    #[test]
+    fn parse_sha256sums_skips_malformed_lines() {
+        let sample = "\
+# comment\n\
+only_one_token\n\
+not-a-hex-hash  canopy.exe\n\
+ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *canopy.exe\n";
+        assert_eq!(
+            parse_sha256sums(sample, "canopy.exe"),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string())
+        );
+        assert_eq!(parse_sha256sums("only_one_token\n", "canopy.exe"), None);
     }
 
     #[test]

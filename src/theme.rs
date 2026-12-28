@@ -3,9 +3,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 use tiny_skia::{Color, Pixmap};
 use windows::core::{w, PCSTR};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_SZ, REG_VALUE_TYPE,
@@ -127,7 +130,12 @@ static UXTHEME_MENU_FNS: OnceLock<Option<UxThemeMenuFns>> = OnceLock::new();
 fn uxtheme_menu_fns() -> Option<&'static UxThemeMenuFns> {
     UXTHEME_MENU_FNS
         .get_or_init(|| unsafe {
-            let hmod = LoadLibraryW(w!("uxtheme.dll")).ok()?;
+            let hmod = LoadLibraryExW(
+                w!("uxtheme.dll"),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
             let set_mode = GetProcAddress(hmod, PCSTR(135usize as *const u8))?;
             let flush = GetProcAddress(hmod, PCSTR(136usize as *const u8))?;
             Some(UxThemeMenuFns {

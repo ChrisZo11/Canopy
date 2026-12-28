@@ -38,6 +38,15 @@ const TIMER_FLYOUT_CARET: usize = 41;
 const CF_UNICODETEXT: u32 = 13;
 const WIFI_PASSWORD_MAX_CHARS: usize = 63;
 
+const CC_WIDTH_DIP: f32 = 324.0;
+const CC_PAD_DIP: f32 = 12.0;
+const CC_GAP_DIP: f32 = 10.0;
+const CC_TILE_H_DIP: f32 = 52.0;
+const CC_SLIDER_CARD_H_DIP: f32 = 62.0;
+const CC_FOOTER_H_DIP: f32 = 38.0;
+const CC_HEIGHT_DIP: f32 =
+    CC_PAD_DIP + CC_TILE_H_DIP * 2.0 + CC_GAP_DIP * 4.0 + CC_SLIDER_CARD_H_DIP * 2.0 + CC_FOOTER_H_DIP;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutKind {
     ControlCenter,
@@ -509,49 +518,49 @@ pub fn on_theme_changed(cfg: &Config) {
 impl FlyoutState {
     fn card_bg(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(28, 28, 32, 255)
+            Color::from_rgba8(22, 22, 26, 244)
         } else {
-            Color::from_rgba8(252, 252, 254, 255)
+            Color::from_rgba8(248, 248, 252, 248)
         }
     }
 
     fn card_border(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(58, 58, 66, 255)
+            Color::from_rgba8(255, 255, 255, 36)
         } else {
-            Color::from_rgba8(212, 212, 220, 255)
+            Color::from_rgba8(0, 0, 0, 28)
         }
     }
 
     fn subcard_bg(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(40, 40, 46, 255)
+            Color::from_rgba8(38, 38, 44, 242)
         } else {
-            Color::from_rgba8(243, 243, 246, 255)
+            Color::from_rgba8(255, 255, 255, 235)
         }
     }
 
     fn subcard_hover(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(54, 54, 62, 255)
+            Color::from_rgba8(52, 52, 60, 248)
         } else {
-            Color::from_rgba8(229, 229, 236, 255)
+            Color::from_rgba8(232, 232, 240, 248)
         }
     }
 
     fn inactive_badge_bg(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(62, 62, 70, 255)
+            Color::from_rgba8(58, 58, 66, 255)
         } else {
-            Color::from_rgba8(224, 224, 232, 255)
+            Color::from_rgba8(226, 226, 234, 255)
         }
     }
 
     fn track_bg(&self) -> Color {
         if self.palette.is_dark {
-            Color::from_rgba8(64, 64, 72, 255)
+            Color::from_rgba8(56, 56, 64, 255)
         } else {
-            Color::from_rgba8(220, 220, 228, 255)
+            Color::from_rgba8(218, 218, 228, 255)
         }
     }
 
@@ -576,7 +585,7 @@ impl FlyoutState {
         };
 
         let width_dip = match kind {
-            FlyoutKind::ControlCenter => 324.0,
+            FlyoutKind::ControlCenter => CC_WIDTH_DIP,
             FlyoutKind::Wifi | FlyoutKind::Bluetooth | FlyoutKind::Volume | FlyoutKind::Calendar => {
                 296.0
             }
@@ -590,7 +599,7 @@ impl FlyoutState {
                 .clamp(220.0, 440.0),
         };
         let height_dip = match kind {
-            FlyoutKind::ControlCenter => 360.0,
+            FlyoutKind::ControlCenter => CC_HEIGHT_DIP,
             FlyoutKind::Wifi => {
                 // Drop prompt automatically if Wi-Fi was turned off or already connected to that SSID.
                 if let Some(ref prompt) = self.wifi_prompt {
@@ -651,7 +660,7 @@ impl FlyoutState {
 
         let wf = w as f32;
         let hf = h as f32;
-        let card_r = 14.0 * s;
+        let card_r = 16.0 * s;
 
         if let Some(bg) = rounded_rect(0.5, 0.5, wf - 1.0, hf - 1.0, card_r) {
             fill_path(&mut pm, &bg, self.card_bg());
@@ -722,9 +731,14 @@ impl FlyoutState {
 
     fn draw_subcard(&self, pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
         let s = self.scale;
-        if let Some(p) = rounded_rect(x, y, w, h, 10.0 * s) {
+        let border = if self.palette.is_dark {
+            Color::from_rgba8(255, 255, 255, 20)
+        } else {
+            Color::from_rgba8(0, 0, 0, 18)
+        };
+        if let Some(p) = rounded_rect(x, y, w, h, 12.0 * s) {
             fill_path(pm, &p, self.subcard_bg());
-            stroke_path(pm, &p, self.palette.border, 0.8);
+            stroke_path(pm, &p, border, 0.85);
         }
     }
 
@@ -738,23 +752,32 @@ impl FlyoutState {
         enabled: bool,
     ) {
         let s = self.scale;
-        let th = 18.0 * s;
+        let th = 20.0 * s;
         let ty = cy - th * 0.5;
         let r = th * 0.5;
+        let track_border = if self.palette.is_dark {
+            Color::from_rgba8(255, 255, 255, 22)
+        } else {
+            Color::from_rgba8(0, 0, 0, 18)
+        };
         if let Some(track) = rounded_rect(x, ty, w, th, r) {
             fill_path(pm, &track, self.track_bg());
-            stroke_path(pm, &track, self.palette.border, 0.7);
+            stroke_path(pm, &track, track_border, 0.75);
         }
         let f = frac.clamp(0.0, 1.0);
-        let fill_w = (w * f).max(th * 0.9);
         if enabled {
-            if let Some(fill) = rounded_rect(x, ty, fill_w.min(w), th, r) {
-                fill_path(pm, &fill, self.palette.accent);
-            }
-            let kx = (x + fill_w.min(w) - r).clamp(x + r, x + w - r);
-            if let Some(knob) = circle(kx, cy, r - 1.5 * s) {
-                fill_path(pm, &knob, Color::from_rgba8(255, 255, 255, 252));
-                stroke_path(pm, &knob, Color::from_rgba8(0, 0, 0, 38), 0.75 * s);
+            let kx = if f > 0.005 {
+                let fill_w = (w * f).max(th).min(w);
+                if let Some(fill) = rounded_rect(x, ty, fill_w, th, r) {
+                    fill_path(pm, &fill, self.palette.accent);
+                }
+                (x + fill_w - r).clamp(x + r, x + w - r)
+            } else {
+                x + r
+            };
+            if let Some(knob) = circle(kx, cy, r - 2.0 * s) {
+                fill_path(pm, &knob, Color::from_rgba8(255, 255, 255, 254));
+                stroke_path(pm, &knob, Color::from_rgba8(0, 0, 0, 48), 0.9 * s);
             }
         }
     }
@@ -815,14 +838,13 @@ impl FlyoutState {
         snap: &SystemSnapshot,
     ) {
         let s = self.scale;
-        let pad = 12.0 * s;
-        let gap = 10.0 * s;
+        let pad = CC_PAD_DIP * s;
+        let gap = CC_GAP_DIP * s;
         let iw = wf - pad * 2.0;
-        let col1_w = 148.0 * s;
-        let col2_w = iw - col1_w - gap;
+        let col_w = (iw - gap) * 0.5;
         let x1 = pad;
-        let x2 = pad + col1_w + gap;
-        let tile_h = 48.0 * s;
+        let x2 = pad + col_w + gap;
+        let tile_h = CC_TILE_H_DIP * s;
         let y0 = pad;
 
         // Left column: Wi-Fi + Bluetooth split pills
@@ -841,7 +863,7 @@ impl FlyoutState {
             pm,
             x1,
             y0,
-            col1_w,
+            col_w,
             tile_h,
             snap.wifi_on,
             "Wi-Fi",
@@ -864,8 +886,8 @@ impl FlyoutState {
         self.draw_cc_split_tile(
             pm,
             x1,
-            y0 + tile_h + 8.0 * s,
-            col1_w,
+            y0 + tile_h + gap,
+            col_w,
             tile_h,
             snap.bt_on,
             "Bluetooth",
@@ -880,36 +902,50 @@ impl FlyoutState {
             pm,
             x2,
             y0,
-            col2_w,
+            col_w,
             tile_h,
-            snap.dark_mode,
+            if snap.dark_mode {
+                Some(self.palette.accent)
+            } else {
+                None
+            },
             "Dark Mode",
             if snap.dark_mode { "On" } else { "Off" },
             CcIcon::DarkMode,
             HitAction::ToggleDarkMode,
         );
+        let power_color = match snap.power_mode {
+            PowerMode::Efficiency => Some(Color::from_rgba8(48, 209, 88, 255)),
+            PowerMode::Balanced => None,
+            PowerMode::Performance => Some(Color::from_rgba8(255, 159, 10, 255)),
+        };
         self.draw_cc_action_tile(
             pm,
             x2,
-            y0 + tile_h + 8.0 * s,
-            col2_w,
+            y0 + tile_h + gap,
+            col_w,
             tile_h,
-            snap.power_mode != PowerMode::Balanced,
+            power_color,
             "Power",
             snap.power_mode.label(),
             CcIcon::Power,
             HitAction::CyclePowerMode,
         );
 
+        // Shared slider card geometry
+        let card_h = CC_SLIDER_CARD_H_DIP * s;
+        let icon_cx = x1 + 21.0 * s;
+        let tx0 = x1 + 38.0 * s;
+        let tw = iw - 50.0 * s;
+
         // Display Brightness card
-        let dy = y0 + tile_h * 2.0 + 18.0 * s;
-        let dh = 56.0 * s;
-        self.draw_subcard(pm, x1, dy, iw, dh);
+        let dy = y0 + tile_h * 2.0 + gap * 2.0;
+        self.draw_subcard(pm, x1, dy, iw, card_h);
         draw_text(
             pm,
             "Display",
             x1 + 12.0 * s,
-            dy + 8.0 * s,
+            dy + 9.0 * s,
             12.0 * s,
             FontKind::Bold,
             self.palette.text,
@@ -924,44 +960,53 @@ impl FlyoutState {
             pm,
             &bright_lbl,
             x1 + iw - 12.0 * s - blw,
-            dy + 8.5 * s,
+            dy + 9.5 * s,
             11.0 * s,
             FontKind::Regular,
             self.palette.text_dim,
         );
-        draw_sun_icon(pm, x1 + 19.0 * s, dy + 38.0 * s, s, self.palette.text_dim);
-        let b_tx0 = x1 + 36.0 * s;
-        let b_tw = iw - 48.0 * s;
+        let b_cy = dy + 42.0 * s;
+        draw_sun_icon(
+            pm,
+            icon_cx,
+            b_cy,
+            s,
+            if snap.brightness_available {
+                self.palette.text
+            } else {
+                self.palette.text_dim
+            },
+        );
         self.draw_slider(
             pm,
-            b_tx0,
-            dy + 38.0 * s,
-            b_tw,
+            tx0,
+            b_cy,
+            tw,
             snap.brightness as f32 / 100.0,
             snap.brightness_available,
         );
         if snap.brightness_available {
-            self.brightness_track = Some((b_tx0, b_tx0 + b_tw));
+            self.brightness_track = Some((tx0, tx0 + tw));
             self.push_hit(
-                b_tx0 - 4.0 * s,
-                dy + 26.0 * s,
-                b_tx0 + b_tw + 4.0 * s,
-                dy + 50.0 * s,
-                8.0 * s,
+                tx0 - 4.0 * s,
+                dy + 29.0 * s,
+                tx0 + tw + 4.0 * s,
+                dy + 55.0 * s,
+                10.0 * s,
                 false,
                 HitAction::BrightnessSlider,
             );
         }
 
         // Sound card
-        let sy = dy + dh + 8.0 * s;
-        let sh = 58.0 * s;
-        self.draw_subcard(pm, x1, sy, iw, sh);
+        let sy = dy + card_h + gap;
+        self.draw_subcard(pm, x1, sy, iw, card_h);
+        let (sound_w, _) = measure("Sound", 12.0 * s, FontKind::Bold);
         draw_text(
             pm,
             "Sound",
             x1 + 12.0 * s,
-            sy + 8.0 * s,
+            sy + 9.0 * s,
             12.0 * s,
             FontKind::Bold,
             self.palette.text,
@@ -972,155 +1017,156 @@ impl FlyoutState {
             format!("{}%", (snap.volume * 100.0).round() as u8)
         };
         let (vlw, _) = measure(&vol_lbl, 11.0 * s, FontKind::Regular);
-        let chev_reserve = 14.0 * s;
-        let dev_fitted = fit_ellipsis(
-            &snap.audio_device,
-            11.0 * s,
-            FontKind::Regular,
-            (iw - 96.0 * s - vlw - chev_reserve).max(40.0 * s),
-        );
-        draw_text(
-            pm,
-            &dev_fitted,
-            x1 + 58.0 * s,
-            sy + 8.5 * s,
-            11.0 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
+        let vol_color = if snap.muted {
+            Color::from_rgba8(255, 90, 82, 255)
+        } else {
+            self.palette.text_dim
+        };
         draw_text(
             pm,
             &vol_lbl,
-            x1 + iw - 12.0 * s - chev_reserve - vlw,
-            sy + 8.5 * s,
+            x1 + iw - 12.0 * s - vlw,
+            sy + 9.5 * s,
             11.0 * s,
+            FontKind::Regular,
+            vol_color,
+        );
+        let pill_x = x1 + 12.0 * s + sound_w + 8.0 * s;
+        let pill_max_w = (x1 + iw - 12.0 * s - vlw - 8.0 * s - pill_x).max(48.0 * s);
+        let dev_fitted = fit_ellipsis(
+            &snap.audio_device,
+            10.5 * s,
+            FontKind::Regular,
+            (pill_max_w - 20.0 * s).max(28.0 * s),
+        );
+        let (dw, dh) = measure(&dev_fitted, 10.5 * s, FontKind::Regular);
+        let pill_w = (dw + 20.0 * s).min(pill_max_w);
+        let pill_h = 20.0 * s;
+        let pill_y = sy + 6.5 * s;
+        let pill_fill = if self.palette.is_dark {
+            Color::from_rgba8(255, 255, 255, 14)
+        } else {
+            Color::from_rgba8(0, 0, 0, 10)
+        };
+        if let Some(pp) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 10.0 * s) {
+            fill_path(pm, &pp, pill_fill);
+        }
+        draw_text(
+            pm,
+            &dev_fitted,
+            pill_x + 7.0 * s,
+            pill_y + (pill_h - dh) * 0.5,
+            10.5 * s,
             FontKind::Regular,
             self.palette.text_dim,
         );
         draw_chevron(
             pm,
-            x1 + iw - 12.0 * s,
-            sy + 15.0 * s,
-            s * 0.85,
+            pill_x + pill_w - 7.5 * s,
+            pill_y + pill_h * 0.5,
+            s * 0.7,
             false,
             self.palette.text_dim,
         );
         self.push_hit(
-            x1 + 2.0 * s,
-            sy + 2.0 * s,
-            x1 + iw - 2.0 * s,
-            sy + 25.0 * s,
-            7.0 * s,
+            pill_x,
+            pill_y,
+            pill_x + pill_w,
+            pill_y + pill_h,
+            10.0 * s,
             true,
             HitAction::OpenSubFlyout(FlyoutKind::Volume),
         );
+        let v_cy = sy + 42.0 * s;
         draw_speaker_icon(
             pm,
-            x1 + 11.0 * s,
-            sy + 39.0 * s,
+            icon_cx - 8.5 * s,
+            v_cy,
             s,
             snap.muted,
             snap.volume,
             self.palette.text,
         );
         self.push_hit(
-            x1 + 6.0 * s,
-            sy + 27.0 * s,
-            x1 + 31.0 * s,
-            sy + 51.0 * s,
-            6.0 * s,
+            x1 + 8.0 * s,
+            sy + 29.0 * s,
+            x1 + 34.0 * s,
+            sy + 55.0 * s,
+            8.0 * s,
             true,
             HitAction::ToggleMute,
         );
-        let v_tx0 = x1 + 36.0 * s;
-        let v_tw = iw - 48.0 * s;
         self.draw_slider(
             pm,
-            v_tx0,
-            sy + 39.0 * s,
-            v_tw,
+            tx0,
+            v_cy,
+            tw,
             if snap.muted { 0.0 } else { snap.volume },
             true,
         );
-        self.volume_track = Some((v_tx0, v_tx0 + v_tw));
+        self.volume_track = Some((tx0, tx0 + tw));
         self.push_hit(
-            v_tx0 - 4.0 * s,
-            sy + 27.0 * s,
-            v_tx0 + v_tw + 4.0 * s,
-            sy + 51.0 * s,
-            8.0 * s,
+            tx0 - 4.0 * s,
+            sy + 29.0 * s,
+            tx0 + tw + 4.0 * s,
+            sy + 55.0 * s,
+            10.0 * s,
             false,
             HitAction::VolumeSlider,
         );
 
-        // Now Playing card
-        let my = sy + sh + 8.0 * s;
-        let mh = 54.0 * s;
-        self.draw_subcard(pm, x1, my, iw, mh);
-        let btn_sz = 24.0 * s;
-        let btn_gap = 6.0 * s;
-        let btns_w = btn_sz * 3.0 + btn_gap * 2.0;
-        let text_max_w = (iw - btns_w - 28.0 * s).max(80.0 * s);
-        let title_str = if snap.media_available && !snap.media_title.is_empty() {
-            fit_ellipsis(&snap.media_title, 12.0 * s, FontKind::Bold, text_max_w)
+        // Footer bar
+        let footer_h = CC_FOOTER_H_DIP * s;
+        let fy = hf - footer_h;
+        let fcy = fy + footer_h * 0.5;
+        let divider_col = if self.palette.is_dark {
+            Color::from_rgba8(255, 255, 255, 18)
         } else {
-            "Not Playing".to_string()
+            Color::from_rgba8(0, 0, 0, 16)
         };
-        let artist_str = if snap.media_available && !snap.media_artist.is_empty() {
-            fit_ellipsis(&snap.media_artist, 10.5 * s, FontKind::Regular, text_max_w)
-        } else {
-            "System Media".to_string()
-        };
-        draw_text(
-            pm,
-            &title_str,
-            x1 + 12.0 * s,
-            my + 10.0 * s,
-            12.0 * s,
-            FontKind::Bold,
-            self.palette.text,
-        );
-        draw_text(
-            pm,
-            &artist_str,
-            x1 + 12.0 * s,
-            my + 28.0 * s,
-            10.5 * s,
-            FontKind::Regular,
-            self.palette.text_dim,
-        );
-        let bx_start = x1 + iw - 10.0 * s - btns_w;
-        let bcy = my + mh * 0.5;
-        for (idx, act) in [
-            MediaAction::Prev,
-            MediaAction::PlayPause,
-            MediaAction::Next,
-        ]
-        .iter()
-        .enumerate()
-        {
-            let bx = bx_start + idx as f32 * (btn_sz + btn_gap);
-            let bcx = bx + btn_sz * 0.5;
-            if let Some(c) = circle(bcx, bcy, btn_sz * 0.5) {
-                fill_path(pm, &c, self.inactive_badge_bg());
-            }
-            draw_media_glyph(pm, bcx, bcy, s, *act, snap.media_playing, self.palette.text);
-            self.push_hit(
-                bx,
-                bcy - btn_sz * 0.5,
-                bx + btn_sz,
-                bcy + btn_sz * 0.5,
-                btn_sz * 0.5,
-                true,
-                HitAction::Media(*act),
-            );
+        if let Some(line) = rounded_rect(pad, fy, iw, 1.0, 0.0) {
+            fill_path(pm, &line, divider_col);
         }
 
-        // Footer bar
-        let fy = hf - 34.0 * s;
-        if let Some(line) = rounded_rect(pad, fy, iw, 1.0, 0.0) {
-            fill_path(pm, &line, self.palette.border);
+        // Right footer utility buttons: Task Manager + Settings
+        let btn_sz = 26.0 * s;
+        let btn_y = fcy - btn_sz * 0.5;
+        let util_bg = if self.palette.is_dark {
+            Color::from_rgba8(255, 255, 255, 12)
+        } else {
+            Color::from_rgba8(0, 0, 0, 10)
+        };
+        let gear_x = wf - pad - btn_sz;
+        if let Some(bp) = rounded_rect(gear_x, btn_y, btn_sz, btn_sz, 8.0 * s) {
+            fill_path(pm, &bp, util_bg);
         }
+        draw_gear_icon(pm, gear_x + 13.0 * s, fcy, s, self.palette.text_dim);
+        self.push_hit(
+            gear_x,
+            btn_y,
+            gear_x + btn_sz,
+            btn_y + btn_sz,
+            8.0 * s,
+            true,
+            HitAction::OpenUri("ms-settings:"),
+        );
+
+        let tm_x = gear_x - 32.0 * s;
+        if let Some(bp) = rounded_rect(tm_x, btn_y, btn_sz, btn_sz, 8.0 * s) {
+            fill_path(pm, &bp, util_bg);
+        }
+        draw_taskmgr_icon(pm, tm_x + 13.0 * s, fcy, s, self.palette.text_dim);
+        self.push_hit(
+            tm_x,
+            btn_y,
+            tm_x + btn_sz,
+            btn_y + btn_sz,
+            8.0 * s,
+            true,
+            HitAction::OpenUri("taskmgr.exe"),
+        );
+
+        // Left footer battery pill
         if snap.battery_present {
             let b_str = if snap.battery_charging {
                 format!("{}% · Charging", snap.battery_pct)
@@ -1130,60 +1176,45 @@ impl FlyoutState {
             } else {
                 format!("{}%", snap.battery_pct)
             };
-            draw_mini_battery(
+            let max_bat_text_w = (tm_x - x1 - 48.0 * s).max(40.0 * s);
+            let b_fit = fit_ellipsis(&b_str, 11.5 * s, FontKind::Regular, max_bat_text_w);
+            let (bw, bh) = measure(&b_fit, 11.5 * s, FontKind::Regular);
+            draw_mini_battery_ssaa(
                 pm,
-                x1 + 4.0 * s,
-                fy + 17.0 * s,
+                x1 + 6.0 * s,
+                fcy,
                 s,
                 snap.battery_pct,
                 snap.battery_charging,
                 self.palette.text,
             );
-            let (_, bh) = measure(&b_str, 11.5 * s, FontKind::Regular);
             draw_text(
                 pm,
-                &b_str,
-                x1 + 28.0 * s,
-                fy + (34.0 * s - bh) * 0.5,
+                &b_fit,
+                x1 + 33.0 * s,
+                fcy - bh * 0.5,
                 11.5 * s,
                 FontKind::Regular,
                 self.palette.text_dim,
             );
+            draw_chevron(
+                pm,
+                x1 + 33.0 * s + bw + 8.0 * s,
+                fcy,
+                s * 0.72,
+                false,
+                self.palette.text_dim,
+            );
             self.push_hit(
                 x1,
-                fy + 3.0 * s,
-                x1 + 150.0 * s,
-                hf - 3.0 * s,
-                7.0 * s,
+                fy + 6.0 * s,
+                x1 + 33.0 * s + bw + 16.0 * s,
+                hf - 6.0 * s,
+                8.0 * s,
                 true,
                 HitAction::OpenSubFlyout(FlyoutKind::Battery),
             );
         }
-
-        // Right footer buttons: Task Manager icon + Settings gear icon
-        let gear_x = wf - pad - 24.0 * s;
-        draw_gear_icon(pm, gear_x + 12.0 * s, fy + 17.0 * s, s, self.palette.text_dim);
-        self.push_hit(
-            gear_x,
-            fy + 5.0 * s,
-            gear_x + 24.0 * s,
-            fy + 29.0 * s,
-            6.0 * s,
-            true,
-            HitAction::OpenUri("ms-settings:"),
-        );
-
-        let tm_x = gear_x - 30.0 * s;
-        draw_taskmgr_icon(pm, tm_x + 12.0 * s, fy + 17.0 * s, s, self.palette.text_dim);
-        self.push_hit(
-            tm_x,
-            fy + 5.0 * s,
-            tm_x + 24.0 * s,
-            fy + 29.0 * s,
-            6.0 * s,
-            true,
-            HitAction::OpenUri("taskmgr.exe"),
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1204,8 +1235,8 @@ impl FlyoutState {
         let s = self.scale;
         self.draw_subcard(pm, x, y, w, h);
 
-        let r = 14.0 * s;
-        let cx = x + 22.0 * s;
+        let r = 15.0 * s;
+        let cx = x + 23.0 * s;
         let cy = y + h * 0.5;
         let badge_bg = if active {
             self.palette.accent
@@ -1222,35 +1253,39 @@ impl FlyoutState {
         }
         draw_cc_icon(pm, cx, cy, s, icon, icon_color);
         self.push_hit(
-            cx - r,
-            cy - r,
-            cx + r,
-            cy + r,
-            r,
+            x + 4.0 * s,
+            y + 4.0 * s,
+            x + 40.0 * s,
+            y + h - 4.0 * s,
+            10.0 * s,
             true,
             toggle_action,
         );
 
-        let tx = x + 42.0 * s;
-        let max_tw = (w - 60.0 * s).max(30.0 * s);
-        draw_text(pm, title, tx, y + 8.0 * s, 12.0 * s, FontKind::Bold, self.palette.text);
+        let tx = x + 44.0 * s;
+        let max_tw = (w - 64.0 * s).max(30.0 * s);
         let sub_fit = fit_ellipsis(sub, 10.5 * s, FontKind::Regular, max_tw);
+        let (_, title_h) = measure(title, 12.0 * s, FontKind::Bold);
+        let (_, sub_h) = measure(&sub_fit, 10.5 * s, FontKind::Regular);
+        let stack_gap = 2.0 * s;
+        let ty = y + (h - (title_h + stack_gap + sub_h)) * 0.5;
+        draw_text(pm, title, tx, ty, 12.0 * s, FontKind::Bold, self.palette.text);
         draw_text(
             pm,
             &sub_fit,
             tx,
-            y + 25.0 * s,
+            ty + title_h + stack_gap,
             10.5 * s,
             FontKind::Regular,
             self.palette.text_dim,
         );
-        draw_chevron(pm, x + w - 12.0 * s, cy, s, false, self.palette.text_dim);
+        draw_chevron(pm, x + w - 12.0 * s, cy, s * 0.85, false, self.palette.text_dim);
         self.push_hit(
-            tx - 2.0 * s,
-            y + 2.0 * s,
-            x + w - 2.0 * s,
-            y + h - 2.0 * s,
-            8.0 * s,
+            x + 41.0 * s,
+            y + 3.0 * s,
+            x + w - 3.0 * s,
+            y + h - 3.0 * s,
+            9.0 * s,
             true,
             sub_action,
         );
@@ -1264,7 +1299,7 @@ impl FlyoutState {
         y: f32,
         w: f32,
         h: f32,
-        active: bool,
+        active_color: Option<Color>,
         title: &str,
         sub: &str,
         icon: CcIcon,
@@ -1273,15 +1308,11 @@ impl FlyoutState {
         let s = self.scale;
         self.draw_subcard(pm, x, y, w, h);
 
-        let r = 14.0 * s;
-        let cx = x + 22.0 * s;
+        let r = 15.0 * s;
+        let cx = x + 23.0 * s;
         let cy = y + h * 0.5;
-        let badge_bg = if active {
-            self.palette.accent
-        } else {
-            self.inactive_badge_bg()
-        };
-        let icon_color = if active {
+        let badge_bg = active_color.unwrap_or_else(|| self.inactive_badge_bg());
+        let icon_color = if active_color.is_some() {
             Color::from_rgba8(255, 255, 255, 255)
         } else {
             self.palette.text
@@ -1291,20 +1322,24 @@ impl FlyoutState {
         }
         draw_cc_icon(pm, cx, cy, s, icon, icon_color);
 
-        let tx = x + 42.0 * s;
-        let max_tw = (w - 48.0 * s).max(30.0 * s);
-        draw_text(pm, title, tx, y + 8.0 * s, 12.0 * s, FontKind::Bold, self.palette.text);
+        let tx = x + 44.0 * s;
+        let max_tw = (w - 52.0 * s).max(30.0 * s);
         let sub_fit = fit_ellipsis(sub, 10.5 * s, FontKind::Regular, max_tw);
+        let (_, title_h) = measure(title, 12.0 * s, FontKind::Bold);
+        let (_, sub_h) = measure(&sub_fit, 10.5 * s, FontKind::Regular);
+        let stack_gap = 2.0 * s;
+        let ty = y + (h - (title_h + stack_gap + sub_h)) * 0.5;
+        draw_text(pm, title, tx, ty, 12.0 * s, FontKind::Bold, self.palette.text);
         draw_text(
             pm,
             &sub_fit,
             tx,
-            y + 25.0 * s,
+            ty + title_h + stack_gap,
             10.5 * s,
             FontKind::Regular,
             self.palette.text_dim,
         );
-        self.push_hit(x, y, x + w, y + h, 10.0 * s, true, action);
+        self.push_hit(x, y, x + w, y + h, 12.0 * s, true, action);
     }
 
     fn render_wifi(&mut self, pm: &mut Pixmap, wf: f32, hf: f32, snap: &SystemSnapshot) {
@@ -3668,7 +3703,7 @@ fn draw_cc_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, icon: CcIcon, color: 
                 pb.move_to(cx - rad * 0.72, by - rad * 0.65);
                 pb.quad_to(cx, by - rad * 1.15, cx + rad * 0.72, by - rad * 0.65);
                 if let Some(arc) = pb.finish() {
-                    stroke_path(pm, &arc, color, 1.45 * s);
+                    stroke_path_round(pm, &arc, color, 1.45 * s);
                 }
             }
         }
@@ -3681,7 +3716,7 @@ fn draw_cc_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, icon: CcIcon, color: 
             pb.line_to(cx + 2.8 * s, cy - 2.6 * s);
             pb.line_to(cx - 2.6 * s, cy + 3.2 * s);
             if let Some(p) = pb.finish() {
-                stroke_path(pm, &p, color, 1.35 * s);
+                stroke_path_round(pm, &p, color, 1.35 * s);
             }
         }
         CcIcon::DarkMode => {
@@ -3713,7 +3748,7 @@ fn draw_cc_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, icon: CcIcon, color: 
 
 fn draw_sun_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
     if let Some(c) = circle(cx, cy, 3.0 * s) {
-        stroke_path(pm, &c, color, 1.25 * s);
+        stroke_path_round(pm, &c, color, 1.25 * s);
     }
     for i in 0..8 {
         let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
@@ -3722,7 +3757,7 @@ fn draw_sun_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {
         pb.move_to(cx + cos_a * 4.6 * s, cy + sin_a * 4.6 * s);
         pb.line_to(cx + cos_a * 6.5 * s, cy + sin_a * 6.5 * s);
         if let Some(ray) = pb.finish() {
-            stroke_path(pm, &ray, color, 1.2 * s);
+            stroke_path_round(pm, &ray, color, 1.2 * s);
         }
     }
 }
@@ -3754,7 +3789,7 @@ fn draw_speaker_icon(
         pb2.move_to(x + 15.0 * s, cy - 2.8 * s);
         pb2.line_to(x + 10.5 * s, cy + 2.8 * s);
         if let Some(xs) = pb2.finish() {
-            stroke_path(pm, &xs, Color::from_rgba8(255, 69, 58, 255), 1.4 * s);
+            stroke_path_round(pm, &xs, Color::from_rgba8(255, 69, 58, 255), 1.4 * s);
         }
     } else {
         if vol > 0.05 {
@@ -3762,7 +3797,7 @@ fn draw_speaker_icon(
             pb2.move_to(x + 10.5 * s, cy - 2.8 * s);
             pb2.quad_to(x + 12.8 * s, cy, x + 10.5 * s, cy + 2.8 * s);
             if let Some(w1) = pb2.finish() {
-                stroke_path(pm, &w1, color, 1.3 * s);
+                stroke_path_round(pm, &w1, color, 1.3 * s);
             }
         }
         if vol > 0.45 {
@@ -3770,7 +3805,7 @@ fn draw_speaker_icon(
             pb3.move_to(x + 12.8 * s, cy - 4.6 * s);
             pb3.quad_to(x + 16.0 * s, cy, x + 12.8 * s, cy + 4.6 * s);
             if let Some(w2) = pb3.finish() {
-                stroke_path(pm, &w2, color, 1.3 * s);
+                stroke_path_round(pm, &w2, color, 1.3 * s);
             }
         }
     }
@@ -3841,7 +3876,7 @@ fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, left: bool, color: Co
     pb.line_to(cx + 2.2 * s * dir, cy);
     pb.line_to(cx - 2.0 * s * dir, cy + 4.2 * s);
     if let Some(p) = pb.finish() {
-        stroke_path(pm, &p, color, 1.45 * s);
+        stroke_path_round(pm, &p, color, 1.45 * s);
     }
 }
 
@@ -5124,5 +5159,13 @@ mod tests {
         assert_eq!(compute_volume_flyout_height_dip(0), 210.0 + 32.0);
         assert_eq!(compute_volume_flyout_height_dip(3), 210.0 + 96.0);
         assert_eq!(compute_volume_flyout_height_dip(9), 210.0 + 160.0);
+    }
+
+    #[test]
+    fn control_center_layout_constants_are_symmetric_and_compact() {
+        assert_eq!(CC_HEIGHT_DIP, 318.0);
+        let iw = CC_WIDTH_DIP - CC_PAD_DIP * 2.0;
+        let col_w = (iw - CC_GAP_DIP) * 0.5;
+        assert_eq!(col_w, 145.0);
     }
 }

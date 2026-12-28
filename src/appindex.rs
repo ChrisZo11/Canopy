@@ -163,6 +163,24 @@ pub fn refresh_if_stale(core_hwnd: HWND) {
     }
 }
 
+struct IndexingGuard(bool);
+impl Drop for IndexingGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            INDEXING.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn start_index(core_hwnd: HWND) {
     if INDEXING.swap(true, Ordering::AcqRel) {
         return;
@@ -170,25 +188,27 @@ pub fn start_index(core_hwnd: HWND) {
     let core_raw = core_hwnd.0 as isize;
     let pend = Arc::clone(pending_arc());
 
-    thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name("appindex".into())
         .spawn(move || {
+            let mut guard = IndexingGuard(true);
             let entries = unsafe { enumerate_apps_folder() };
-            if let Ok(mut guard) = pend.lock() {
-                *guard = entries;
+            if let Ok(mut pg) = pend.lock() {
+                *pg = entries;
             }
             let hwnd = HWND(core_raw as *mut core::ffi::c_void);
-            unsafe {
-                if PostMessageW(hwnd, WM_APP_INDEX_READY, WPARAM(0), LPARAM(0)).is_err() {
-                    INDEXING.store(false, Ordering::Release);
-                }
+            if unsafe { PostMessageW(hwnd, WM_APP_INDEX_READY, WPARAM(0), LPARAM(0)).is_ok() } {
+                guard.0 = false;
             }
         })
-        .ok();
+    {
+        INDEXING.store(false, Ordering::Release);
+        log::warn!("Failed to spawn appindex thread: {e}");
+    }
 }
 
 unsafe fn enumerate_apps_folder() -> Vec<AppEntry> {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -219,7 +239,6 @@ unsafe fn enumerate_apps_folder() -> Vec<AppEntry> {
         }
     }
 
-    CoUninitialize();
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     out
 }

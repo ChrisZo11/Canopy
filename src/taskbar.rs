@@ -245,8 +245,23 @@ pub fn rehide_only() {
         return;
     }
     unsafe {
+        let taskbars = collect_all_taskbars();
+        let any_visible = taskbars.iter().any(|&tb| IsWindowVisible(tb).as_bool());
+        if any_visible && !RESTORE_NEEDED.load(Ordering::Acquire) {
+            if let Some(primary) = find_primary_taskbar() {
+                let mut get_abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: primary,
+                    ..Default::default()
+                };
+                let prev = SHAppBarMessage(ABM_GETSTATE, &mut get_abd) as u32;
+                PREV_TASKBAR_STATE.store(prev, Ordering::Release);
+            }
+            RESTORE_NEEDED.store(true, Ordering::SeqCst);
+            save_runtime_snapshot(true);
+        }
         let mut hid_any = false;
-        for tb in collect_all_taskbars() {
+        for tb in taskbars {
             if IsWindowVisible(tb).as_bool() {
                 let _ = ShowWindowAsync(tb, SW_HIDE);
                 hid_any = true;
@@ -326,25 +341,54 @@ pub fn emergency_restore() {
     save_runtime_snapshot(false);
 }
 
-/// Restores taskbar state from `runtime.json` if `dirty` is true (used at startup, `--restore`, `--watchdog`).
-pub fn restore_from_runtime_file() -> bool {
+fn restore_runtime_impl(expected_pid: Option<u32>, force: bool) -> bool {
     let state = runtime::load();
-    if !state.dirty {
+    if !force && !state.dirty {
         return false;
     }
+    if let Some(pid) = expected_pid {
+        if state.pid != pid {
+            log::info!(
+                "Skipping watchdog restore for pid {pid}; runtime.json belongs to pid {}",
+                state.pid
+            );
+            return false;
+        }
+    }
+
+    let prev_state = if state.dirty {
+        state.prev_taskbar_state
+    } else {
+        0
+    };
 
     unsafe {
         remove_all_appbars(&state.appbar_hwnds);
-        restore_taskbars_state_and_show(state.prev_taskbar_state);
+        restore_taskbars_state_and_show(prev_state);
     }
 
     runtime::save(&RuntimeState {
         dirty: false,
         pid: state.pid,
-        prev_taskbar_state: state.prev_taskbar_state,
+        prev_taskbar_state: prev_state,
         appbar_hwnds: Vec::new(),
     });
     true
+}
+
+/// Restores taskbar state from `runtime.json` if `dirty` is true (used at startup).
+pub fn restore_from_runtime_file() -> bool {
+    restore_runtime_impl(None, false)
+}
+
+/// Restores taskbar state from `runtime.json` only if dirty and owned by `pid` (used by `--watchdog`).
+pub fn restore_from_runtime_file_for_pid(pid: u32) -> bool {
+    restore_runtime_impl(Some(pid), false)
+}
+
+/// Force-restores taskbar visibility and non-autohide state even if `runtime.json` is missing, clean, or corrupt.
+pub fn force_restore() -> bool {
+    restore_runtime_impl(None, true)
 }
 
 pub fn is_taskbar_hwnd(hwnd: HWND) -> bool {

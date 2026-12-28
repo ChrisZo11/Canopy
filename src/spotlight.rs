@@ -14,11 +14,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use tiny_skia::{Color, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::w;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
@@ -529,9 +529,9 @@ fn execute_selected(reveal_in_explorer: bool) {
             return None;
         };
         let s = guard.as_ref()?;
-        s.results.get(s.selected).cloned()
+        Some((s.win.hwnd, s.results.get(s.selected)?.clone()))
     });
-    let Some(res) = item else {
+    let Some((hwnd, res)) = item else {
         return;
     };
 
@@ -551,7 +551,7 @@ fn execute_selected(reveal_in_explorer: bool) {
             crate::launcher::open(&uri);
         }
         ResultKind::Calculator { value } => {
-            copy_to_clipboard(&value);
+            copy_to_clipboard(hwnd, &value);
         }
         ResultKind::Web { url } => {
             crate::launcher::open(&url);
@@ -559,20 +559,24 @@ fn execute_selected(reveal_in_explorer: bool) {
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(hwnd).is_err() {
             return None;
         }
         let res = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let hg = HGLOBAL(h.0);
+            let max_u16 = (GlobalSize(hg) / std::mem::size_of::<u16>()).min(4096);
+            if max_u16 == 0 {
+                return None;
+            }
             let ptr = GlobalLock(hg) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 4096 {
+            while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
@@ -584,20 +588,25 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-fn copy_to_clipboard(text: &str) {
+fn copy_to_clipboard(hwnd: HWND, text: &str) {
     let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(hwnd).is_err() {
             return;
         }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+        if EmptyClipboard().is_ok() {
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if ptr.is_null() {
+                    let _ = GlobalFree(hmem);
+                } else {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_err() {
+                        let _ = GlobalFree(hmem);
+                    }
+                }
             }
         }
         let _ = CloseClipboard();
@@ -716,7 +725,7 @@ unsafe extern "system" fn spotlight_wndproc(
             } else if vk == VK_RETURN.0 {
                 execute_selected(ctrl);
             } else if ctrl && vk == b'V' as u16 {
-                if let Some(pasted) = read_clipboard_text() {
+                if let Some(pasted) = read_clipboard_text(hwnd) {
                     let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         SPOTLIGHT.with(|sp| {

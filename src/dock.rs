@@ -1,4 +1,5 @@
 use crate::activate;
+use crate::browser_profiles::{self, DockProfileResolution, ProfilePinSpec};
 use crate::config::{self, Config};
 use crate::frameclock;
 use crate::gfx::icons;
@@ -42,11 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DefWindowProcW, DestroyMenu,
     GetCursorPos, GetForegroundWindow, IsIconic, KillTimer, PostMessageW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync, TrackPopupMenuEx, HWND_BOTTOM,
-    HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CAPTURECHANGED,
-    WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    HWND_TOPMOST, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_MINIMIZE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
 };
 
 #[derive(Clone)]
@@ -57,6 +58,7 @@ struct DockItem {
     label: String,
     icon_path: String,
     custom_icon: Option<String>,
+    profile: Option<DockProfileResolution>,
     running: Option<AppGroup>,
     is_divider_before: bool,
     base_center_x: f32,
@@ -85,6 +87,7 @@ struct DragState {
     label: String,
     icon_path: String,
     custom_icon: Option<String>,
+    profile: Option<DockProfileResolution>,
     grab_offset_x: f32,
     grab_offset_y: f32,
     cur_sx: i32,
@@ -150,14 +153,17 @@ thread_local! {
 
 enum DockAction {
     None,
-    Launch(String),
+    Launch {
+        target: String,
+        new_window: bool,
+    },
     Activate(HWND),
     MinimizeAll(Vec<HWND>),
     ShowContextMenu {
         hwnd: HWND,
         screen_x: i32,
         screen_y: i32,
-        item: DockItem,
+        item: Box<DockItem>,
     },
 }
 
@@ -194,10 +200,12 @@ fn finish_cancel_interaction(outcome: CancelOutcome, release_capture: bool, wake
 }
 
 fn commit_config_change(cfg: Config, update_appbar: bool) {
-    if let Err(e) = config::save(&cfg) {
+    let mut disk = config::load_or_create();
+    disk.dock = cfg.dock;
+    if let Err(e) = config::save(&disk) {
         log::warn!("Failed to save dock config: {e}");
     }
-    crate::update_core_config(cfg);
+    crate::update_core_config(disk);
     if update_appbar {
         update_appbar_pos();
     }
@@ -576,32 +584,20 @@ impl DockState {
         resolved
     }
 
-    fn matches_pinned(&mut self, pinned: &str, app: &AppGroup) -> bool {
-        let p_low = pinned.to_ascii_lowercase();
-        if let Some(aumid_suffix) = p_low.strip_prefix("shell:appsfolder\\") {
-            if let Some(app_aumid) = &app.aumid {
-                if app_aumid.to_ascii_lowercase() == aumid_suffix {
-                    return true;
-                }
-            }
-        }
-        if let Some(app_aumid) = &app.aumid {
-            if app_aumid.to_ascii_lowercase() == p_low {
-                return true;
-            }
-            if let Some(pinned_family) = icons::windows_apps_package_family(pinned) {
-                if let Some(app_family) = app_aumid.split('!').next() {
-                    if app_family.eq_ignore_ascii_case(&pinned_family) {
-                        return true;
-                    }
-                }
-            }
-        }
+    fn matches_pinned(
+        &mut self,
+        pinned: &str,
+        app: &AppGroup,
+        profile: Option<&DockProfileResolution>,
+    ) -> bool {
         let resolved = self.resolve_lnk(pinned);
-        if !app.exe.is_empty() && app.exe.to_ascii_lowercase() == resolved {
-            return true;
-        }
-        false
+        browser_profiles::matches_pinned_entry(
+            pinned,
+            &resolved,
+            profile,
+            &app.exe,
+            app.aumid.as_deref(),
+        )
     }
 
     fn capture_screen_positions(&self) -> (HashMap<String, f32>, HashMap<String, f32>) {
@@ -707,18 +703,22 @@ impl DockState {
             }
         }
 
-        let running_apps = tracker::snapshot();
-        let mut matched_app_indices = vec![false; running_apps.len()];
+        let mut raw_running: Vec<(AppGroup, Option<DockProfileResolution>)> = Vec::new();
+        for app in tracker::snapshot() {
+            raw_running.extend(browser_profiles::resolve_running_group_profiles(&app));
+        }
+        let running_entries = merge_running_entries(raw_running);
+        let mut matched_app_indices = vec![false; running_entries.len()];
         let mut new_items = Vec::new();
         let mut seen_pin_counts: HashMap<String, usize> = HashMap::new();
 
         let pinned_list = self.cfg.dock.pinned.clone();
         for (idx, pinned) in pinned_list.iter().enumerate() {
-            let mut matched: Option<AppGroup> = None;
-            for (r_idx, app) in running_apps.iter().enumerate() {
-                if !matched_app_indices[r_idx] && self.matches_pinned(pinned, app) {
+            let mut matched: Option<(AppGroup, Option<DockProfileResolution>)> = None;
+            for (r_idx, (app, prof)) in running_entries.iter().enumerate() {
+                if !matched_app_indices[r_idx] && self.matches_pinned(pinned, app, prof.as_ref()) {
                     matched_app_indices[r_idx] = true;
-                    matched = Some(app.clone());
+                    matched = Some((app.clone(), prof.clone()));
                     break;
                 }
             }
@@ -731,31 +731,51 @@ impl DockState {
                 format!("pin:{low}#{count}")
             };
 
+            let (matched_app, matched_prof) = match matched {
+                Some((a, p)) => (Some(a), p),
+                None => (None, None),
+            };
+            let profile = matched_prof.or_else(|| browser_profiles::resolve_pinned_profile(pinned));
+
             let (cur, off_x, last_cx) = prev_by_id
                 .get(&id)
                 .copied()
-                .or_else(|| matched.as_ref().and_then(|a| prev_by_run.get(&a.key).copied()))
+                .or_else(|| {
+                    matched_app
+                        .as_ref()
+                        .and_then(|a| prev_by_run.get(&a.key).copied())
+                })
                 .unwrap_or((1.0, 0.0, None));
 
-            let label = matched
-                .as_ref()
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| friendly_pinned_name(pinned));
-            let icon_path = matched
-                .as_ref()
-                .map(|a| {
-                    a.aumid
-                        .as_ref()
-                        .map(|u| format!(r"shell:AppsFolder\{u}"))
-                        .unwrap_or_else(|| a.exe.clone())
-                })
-                .unwrap_or_else(|| pinned.clone());
+            let label = if let Some(prof) = profile.as_ref().filter(|p| p.show_profile_identity) {
+                prof.tooltip_label.clone()
+            } else if let Some(a) = &matched_app {
+                a.name.clone()
+            } else {
+                friendly_pinned_name(pinned)
+            };
+            let icon_path = if let Some(prof) = &profile {
+                prof.spec.exe.clone()
+            } else {
+                matched_app
+                    .as_ref()
+                    .map(|a| {
+                        a.aumid
+                            .as_ref()
+                            .map(|u| format!(r"shell:AppsFolder\{u}"))
+                            .unwrap_or_else(|| a.exe.clone())
+                    })
+                    .unwrap_or_else(|| pinned.clone())
+            };
             let custom_icon = self
                 .cfg
                 .dock
                 .custom_icon_for(pinned)
                 .or_else(|| {
-                    matched.as_ref().and_then(|a| {
+                    matched_app.as_ref().and_then(|a| {
+                        if profile.as_ref().is_some_and(|p| p.show_profile_identity) {
+                            return None;
+                        }
                         a.aumid.as_ref().and_then(|u| {
                             self.cfg
                                 .dock
@@ -772,7 +792,8 @@ impl DockState {
                 label,
                 icon_path,
                 custom_icon,
-                running: matched,
+                profile,
+                running: matched_app,
                 is_divider_before: false,
                 base_center_x: 0.0,
                 cur_scale: cur,
@@ -785,22 +806,44 @@ impl DockState {
 
         let has_pinned = !new_items.is_empty();
         let mut first_unpinned = true;
-        for (r_idx, app) in running_apps.into_iter().enumerate() {
+        for (r_idx, (app, profile)) in running_entries.into_iter().enumerate() {
             if matched_app_indices[r_idx] {
                 continue;
             }
-            let icon_path = app
-                .aumid
-                .as_ref()
-                .map(|u| format!(r"shell:AppsFolder\{u}"))
-                .unwrap_or_else(|| app.exe.clone());
-            let custom_icon = self
-                .cfg
-                .dock
-                .custom_icon_for(&icon_path)
-                .or_else(|| self.cfg.dock.custom_icon_for(&app.exe))
-                .map(str::to_string);
-            let id = format!("run:{}", app.key);
+            let show_prof = profile.as_ref().is_some_and(|p| p.show_profile_identity);
+            let icon_path = if let Some(prof) = &profile {
+                prof.spec.exe.clone()
+            } else {
+                app.aumid
+                    .as_ref()
+                    .map(|u| format!(r"shell:AppsFolder\{u}"))
+                    .unwrap_or_else(|| app.exe.clone())
+            };
+            let custom_icon = if show_prof {
+                profile
+                    .as_ref()
+                    .and_then(|p| self.cfg.dock.custom_icon_for(&p.spec.encode()))
+                    .map(str::to_string)
+            } else {
+                self.cfg
+                    .dock
+                    .custom_icon_for(&icon_path)
+                    .or_else(|| self.cfg.dock.custom_icon_for(&app.exe))
+                    .map(str::to_string)
+            };
+            let id = if show_prof {
+                format!(
+                    "run:prof:{}",
+                    profile.as_ref().unwrap().spec.encode().to_ascii_lowercase()
+                )
+            } else {
+                format!("run:{}", app.key)
+            };
+            let label = if show_prof {
+                profile.as_ref().unwrap().tooltip_label.clone()
+            } else {
+                app.name.clone()
+            };
             let (cur, off_x, last_cx) = prev_by_id
                 .get(&id)
                 .copied()
@@ -810,9 +853,10 @@ impl DockState {
                 id,
                 pinned_index: None,
                 pinned_path: None,
-                label: app.name.clone(),
+                label,
                 icon_path,
                 custom_icon,
+                profile,
                 running: Some(app),
                 is_divider_before: has_pinned && first_unpinned,
                 base_center_x: 0.0,
@@ -1209,22 +1253,16 @@ impl DockState {
                 hovered_rect = [ix, iy, sz, sz];
             }
 
-            let full_pm = match &self.items[i].custom_icon {
-                Some(custom) => icons::get_custom_icon_rc(
-                    custom,
-                    &self.items[i].icon_path,
-                    &self.items[i].label,
-                ),
-                None => icons::get_icon_rc(&self.items[i].icon_path, &self.items[i].label),
-            };
+            let (scale_key, full_pm) = resolve_icon_for_dock(
+                &self.cfg,
+                &self.items[i].icon_path,
+                &self.items[i].label,
+                self.items[i].custom_icon.as_deref(),
+                self.items[i].profile.as_ref(),
+                self.items[i].running.as_ref().map(|a| a.exe.as_str()),
+            );
             let icon_pm = if (self.items[i].cur_scale - 1.0).abs() < 0.002 {
-                match &self.items[i].custom_icon {
-                    Some(custom) => {
-                        let key = format!("custom:{custom}");
-                        icons::get_scaled_icon_rc(&key, &full_pm, base_px)
-                    }
-                    None => icons::get_scaled_icon_rc(&self.items[i].icon_path, &full_pm, base_px),
-                }
+                icons::get_scaled_icon_rc(&scale_key, &full_pm, base_px)
             } else {
                 full_pm
             };
@@ -1244,11 +1282,21 @@ impl DockState {
                 None,
             );
 
-            if self.items[i].running.is_some() {
-                let dot_cx = ix + sz * 0.5;
-                if let Some(dot_path) = circle(dot_cx, dot_y, dot_r) {
-                    fill_path(&mut pixmap, &dot_path, Color::from_rgba8(255, 255, 255, 238));
-                    stroke_path(&mut pixmap, &dot_path, Color::from_rgba8(0, 0, 0, 80), 0.75 * self.scale);
+            if let Some(app) = &self.items[i].running {
+                let count = running_dot_count(app.windows.len());
+                let spacing = 6.5 * self.scale;
+                let base_cx = ix + sz * 0.5;
+                for d in 0..count {
+                    let offset = (d as f32 - (count - 1) as f32 * 0.5) * spacing;
+                    if let Some(dot_path) = circle(base_cx + offset, dot_y, dot_r) {
+                        fill_path(&mut pixmap, &dot_path, Color::from_rgba8(255, 255, 255, 238));
+                        stroke_path(
+                            &mut pixmap,
+                            &dot_path,
+                            Color::from_rgba8(0, 0, 0, 80),
+                            0.75 * self.scale,
+                        );
+                    }
                 }
             }
         }
@@ -1311,10 +1359,14 @@ impl DockState {
             fill_path(&mut pixmap, &shadow_path, Color::from_rgba8(0, 0, 0, 75));
         }
 
-        let icon_pm = match &drag.custom_icon {
-            Some(custom) => icons::get_custom_icon_rc(custom, &drag.icon_path, &drag.label),
-            None => icons::get_icon_rc(&drag.icon_path, &drag.label),
-        };
+        let (_, icon_pm) = resolve_icon_for_dock(
+            &self.cfg,
+            &drag.icon_path,
+            &drag.label,
+            drag.custom_icon.as_deref(),
+            drag.profile.as_ref(),
+            None,
+        );
         let sx = g_icon / icon_pm.width() as f32;
         let sy = g_icon / icon_pm.height() as f32;
         let paint = PixmapPaint {
@@ -1383,17 +1435,28 @@ enum RunningClickDecision {
     None,
 }
 
-fn decide_running_app_click(states: &[(bool, bool)]) -> RunningClickDecision {
+fn running_dot_count(window_count: usize) -> usize {
+    window_count.clamp(1, 3)
+}
+
+fn decide_running_app_click(states: &[(usize, bool, bool)]) -> RunningClickDecision {
     if states.is_empty() {
         return RunningClickDecision::None;
     }
-    // Only minimize if a window of this app is foreground AND not already minimized.
+    // Only act as "already foreground" when a window is foreground AND not minimized.
     // When the sole open window is minimized, Windows can keep GetForegroundWindow()
     // pointing at that iconic HWND; clicking the dock icon must restore it.
-    if states.iter().any(|&(fg, min)| fg && !min) {
-        return RunningClickDecision::MinimizeAll;
+    if let Some(fg_idx) = states.iter().position(|&(_, fg, min)| fg && !min) {
+        if states.len() == 1 {
+            return RunningClickDecision::MinimizeAll;
+        }
+        // Cycle in stable hwnd_id order so Z-order updates after activate() visit every window.
+        let mut order: Vec<usize> = (0..states.len()).collect();
+        order.sort_by_key(|&i| states[i].0);
+        let pos = order.iter().position(|&i| i == fg_idx).unwrap_or(0);
+        return RunningClickDecision::ActivateIndex(order[(pos + 1) % order.len()]);
     }
-    if let Some(idx) = states.iter().position(|&(_, min)| !min) {
+    if let Some(idx) = states.iter().position(|&(_, _, min)| !min) {
         RunningClickDecision::ActivateIndex(idx)
     } else {
         RunningClickDecision::ActivateIndex(0)
@@ -1402,7 +1465,7 @@ fn decide_running_app_click(states: &[(bool, bool)]) -> RunningClickDecision {
 
 fn decide_running_click_with_shift(
     shift_held: bool,
-    states: &[(bool, bool)],
+    states: &[(usize, bool, bool)],
 ) -> RunningClickDecision {
     if shift_held && !states.is_empty() {
         RunningClickDecision::NewWindow
@@ -1493,7 +1556,90 @@ fn insert_dropped_pins(pinned: &mut Vec<String>, paths: &[String], slot: usize) 
     changed
 }
 
+fn merge_running_entries(
+    entries: Vec<(AppGroup, Option<DockProfileResolution>)>,
+) -> Vec<(AppGroup, Option<DockProfileResolution>)> {
+    let mut merged: Vec<(AppGroup, Option<DockProfileResolution>)> = Vec::new();
+    for (incoming_app, incoming_prof) in entries {
+        if let Some(ref prof) = incoming_prof {
+            if let Some((existing_app, _)) = merged.iter_mut().find(|(_, existing_prof)| {
+                existing_prof
+                    .as_ref()
+                    .is_some_and(|ep| ep.spec.matches(&prof.spec))
+            }) {
+                for hwnd in incoming_app.windows {
+                    if !existing_app.windows.contains(&hwnd) {
+                        existing_app.windows.push(hwnd);
+                    }
+                }
+                continue;
+            }
+        }
+        merged.push((incoming_app, incoming_prof));
+    }
+    merged
+}
+
+fn resolve_icon_for_dock(
+    cfg: &Config,
+    icon_path: &str,
+    label: &str,
+    custom_icon: Option<&str>,
+    profile: Option<&DockProfileResolution>,
+    running_exe: Option<&str>,
+) -> (String, std::rc::Rc<Pixmap>) {
+    if let Some(custom) = custom_icon {
+        return (
+            format!("custom:{custom}"),
+            icons::get_custom_icon_rc(custom, icon_path, label),
+        );
+    }
+    if let Some(prof) = profile.filter(|p| p.show_profile_identity) {
+        let base_custom = cfg.dock.custom_icon_for(&prof.spec.exe);
+        let key = format!(
+            "prof:{}:{}:{}:{}",
+            prof.spec.encode(),
+            prof.badge.display_name,
+            prof.badge.avatar_mtime,
+            base_custom.unwrap_or("")
+        );
+        return (
+            key,
+            browser_profiles::get_badged_icon_rc(
+                &prof.spec.exe,
+                &prof.browser_name,
+                base_custom,
+                &prof.badge,
+            ),
+        );
+    }
+    let fallback_exe = running_exe
+        .or_else(|| profile.map(|p| p.spec.exe.as_str()))
+        .unwrap_or("");
+    let key = format!("{icon_path}|{fallback_exe}");
+    (
+        key,
+        icons::get_icon_with_fallback_rc(icon_path, fallback_exe, label),
+    )
+}
+
+fn launch_dock_target(target: &str, new_window: bool) {
+    if let Some(spec) = ProfilePinSpec::parse(target) {
+        browser_profiles::launch_profile(&spec, new_window);
+    } else {
+        crate::launcher::open(target);
+    }
+}
+
 fn item_launch_target(item: &DockItem) -> Option<String> {
+    if let Some(prof) = &item.profile {
+        if prof.show_profile_identity {
+            return Some(prof.spec.encode());
+        }
+        if item.pinned_path.is_none() && !prof.spec.exe.is_empty() {
+            return Some(prof.spec.exe.clone());
+        }
+    }
     if let Some(p) = &item.pinned_path {
         if !p.is_empty() {
             return Some(p.clone());
@@ -1778,6 +1924,14 @@ fn item_pin_entry(item: &DockItem) -> Option<String> {
             return Some(p.clone());
         }
     }
+    if let Some(prof) = &item.profile {
+        if prof.show_profile_identity {
+            return Some(prof.spec.encode());
+        }
+        if !prof.spec.exe.is_empty() {
+            return Some(prof.spec.exe.clone());
+        }
+    }
     if let Some(app) = &item.running {
         let entry = app
             .aumid
@@ -1879,6 +2033,7 @@ unsafe extern "system" fn dock_wndproc(
                                                 label: item.label.clone(),
                                                 icon_path: item.icon_path.clone(),
                                                 custom_icon: item.custom_icon.clone(),
+                                                profile: item.profile.clone(),
                                                 grab_offset_x: press.grab_offset_x,
                                                 grab_offset_y: press.grab_offset_y,
                                                 cur_sx: sx,
@@ -2153,21 +2308,24 @@ unsafe extern "system" fn dock_wndproc(
                     return DockAction::None;
                 }
                 if let Some(app) = &item.running {
-                    let states: Vec<(bool, bool)> = app
+                    let states: Vec<(usize, bool, bool)> = app
                         .windows
                         .iter()
-                        .map(|&w| (w == fg, IsIconic(w).as_bool()))
+                        .map(|&w| (w.0 as usize, w == fg, IsIconic(w).as_bool()))
                         .collect();
                     match decide_running_click_with_shift(shift_held, &states) {
                         RunningClickDecision::NewWindow => item_launch_target(item)
-                            .map(DockAction::Launch)
+                            .map(|target| DockAction::Launch {
+                                target,
+                                new_window: true,
+                            })
                             .unwrap_or(DockAction::None),
                         RunningClickDecision::MinimizeAll => {
                             let to_minimize: Vec<HWND> = app
                                 .windows
                                 .iter()
                                 .zip(states.iter())
-                                .filter_map(|(&w, &(_, min))| (!min).then_some(w))
+                                .filter_map(|(&w, &(_, _, min))| (!min).then_some(w))
                                 .collect();
                             DockAction::MinimizeAll(to_minimize)
                         }
@@ -2177,7 +2335,10 @@ unsafe extern "system" fn dock_wndproc(
                         RunningClickDecision::None => DockAction::None,
                     }
                 } else if let Some(path) = &item.pinned_path {
-                    DockAction::Launch(path.clone())
+                    DockAction::Launch {
+                        target: path.clone(),
+                        new_window: false,
+                    }
                 } else {
                     DockAction::None
                 }
@@ -2206,7 +2367,7 @@ unsafe extern "system" fn dock_wndproc(
             }
 
             match action {
-                DockAction::Launch(path) => crate::launcher::open(&path),
+                DockAction::Launch { target, new_window } => launch_dock_target(&target, new_window),
                 DockAction::Activate(target) => activate::activate(target),
                 DockAction::MinimizeAll(wins) => {
                     for w in wins {
@@ -2256,7 +2417,7 @@ unsafe extern "system" fn dock_wndproc(
                     hwnd: s.win.hwnd,
                     screen_x: s.win_x + mx.round() as i32,
                     screen_y: s.win_y + my.round() as i32,
-                    item: s.items[idx].clone(),
+                    item: Box::new(s.items[idx].clone()),
                 }
             });
 
@@ -2267,7 +2428,7 @@ unsafe extern "system" fn dock_wndproc(
                 item,
             } = action
             {
-                show_context_menu(hwnd, screen_x, screen_y, item);
+                show_context_menu(hwnd, screen_x, screen_y, *item);
             }
             LRESULT(0)
         }
@@ -2314,7 +2475,7 @@ unsafe extern "system" fn dock_wndproc(
                 item_launch_target(item)
             });
             if let Some(target) = launch {
-                crate::launcher::open(&target);
+                launch_dock_target(&target, true);
             }
             LRESULT(0)
         }
@@ -2340,7 +2501,7 @@ unsafe extern "system" fn dock_wndproc(
             let mx = drop_pt.x as f32;
             let my = drop_pt.y as f32;
             let mut save_cfg: Option<Config> = None;
-            let mut open_cmd: Option<(String, Vec<String>)> = None;
+            let mut open_cmd: Option<(String, Vec<String>, Option<ProfilePinSpec>)> = None;
             let mut animate = false;
 
             DOCK.with(|d| {
@@ -2374,8 +2535,16 @@ unsafe extern "system" fn dock_wndproc(
                             }
                             ExternalDropPlan::OpenFiles(files) => {
                                 if let Some(idx) = hit_idx {
-                                    if let Some(target) = item_file_open_target(&s.items[idx]) {
-                                        open_cmd = Some((target, files));
+                                    let prof_spec = s.items[idx]
+                                        .profile
+                                        .as_ref()
+                                        .filter(|p| p.show_profile_identity)
+                                        .map(|p| p.spec.clone());
+                                    if let Some(spec) = prof_spec {
+                                        open_cmd = Some((spec.exe.clone(), files, Some(spec)));
+                                    } else if let Some(target) = item_file_open_target(&s.items[idx])
+                                    {
+                                        open_cmd = Some((target, files, None));
                                     }
                                 }
                             }
@@ -2391,8 +2560,12 @@ unsafe extern "system" fn dock_wndproc(
             if let Some(cfg) = save_cfg {
                 commit_config_change(cfg, true);
             }
-            if let Some((target, files)) = open_cmd {
-                crate::launcher::open_with_files(&target, &files);
+            if let Some((target, files, prof_spec)) = open_cmd {
+                if let Some(spec) = prof_spec {
+                    browser_profiles::launch_profile_with_files(&spec, &files);
+                } else {
+                    crate::launcher::open_with_files(&target, &files);
+                }
             }
             LRESULT(0)
         }
@@ -2529,6 +2702,7 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
     const CMD_MOVE_LEFT: usize = 2005;
     const CMD_MOVE_RIGHT: usize = 2006;
     const CMD_NEW_WINDOW: usize = 2007;
+    const BASE_PROFILE: usize = 3000;
 
     let pinned_len = DOCK.with(|d| {
         d.borrow()
@@ -2536,6 +2710,34 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
             .map(|s| s.cfg.dock.pinned.len())
             .unwrap_or(0)
     });
+
+    let browser_exe_hint = item
+        .profile
+        .as_ref()
+        .map(|p| p.spec.exe.clone())
+        .or_else(|| {
+            item.running
+                .as_ref()
+                .map(|a| a.exe.clone())
+                .filter(|e| !e.is_empty())
+        })
+        .or_else(|| {
+            item.pinned_path.as_deref().and_then(|p| {
+                if let Some(spec) = ProfilePinSpec::parse(p) {
+                    return Some(spec.exe);
+                }
+                if p.to_ascii_lowercase().ends_with(".lnk") {
+                    return resolve_shell_link(p);
+                }
+                Some(p.to_string())
+            })
+        })
+        .unwrap_or_default();
+    let detected_profiles = if !browser_exe_hint.is_empty() {
+        browser_profiles::list_profiles_for_exe(&browser_exe_hint)
+    } else {
+        Vec::new()
+    };
 
     let mut win_hwnds: Vec<HWND> = Vec::new();
     let launch_target = item_launch_target(&item);
@@ -2569,6 +2771,30 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PIN, w!("Remove from Dock"));
     }
 
+    if detected_profiles.len() > 1 {
+        if let Ok(sub_profiles) = CreatePopupMenu() {
+            for (i, dp) in detected_profiles.iter().enumerate() {
+                let is_current = item
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.spec.matches(&dp.spec));
+                let flags = if is_current {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let wide: Vec<u16> = OsStr::new(&dp.profile_name)
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                let _ = AppendMenuW(sub_profiles, flags, BASE_PROFILE + i, PCWSTR(wide.as_ptr()));
+            }
+            if AppendMenuW(hmenu, MF_POPUP, sub_profiles.0 as usize, w!("Profiles")).is_err() {
+                let _ = DestroyMenu(sub_profiles);
+            }
+        }
+    }
+
     if let Some(idx) = item.pinned_index {
         if idx > 0 {
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_MOVE_LEFT, w!("Move Left"));
@@ -2578,18 +2804,20 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         }
     }
 
-    let has_explorer_target = item
+    let explorer_target = item
         .running
         .as_ref()
-        .is_some_and(|app| !app.exe.is_empty())
-        || item
-            .running
-            .is_none()
-            && item
-                .pinned_path
-                .as_deref()
-                .is_some_and(|p| Path::new(p).exists());
-    if has_explorer_target {
+        .map(|a| a.exe.clone())
+        .filter(|e| !e.is_empty())
+        .or_else(|| {
+            item.pinned_path.as_deref().and_then(|p| {
+                if let Some(spec) = ProfilePinSpec::parse(p) {
+                    return Path::new(&spec.exe).exists().then_some(spec.exe);
+                }
+                Path::new(p).exists().then(|| p.to_string())
+            })
+        });
+    if explorer_target.is_some() {
         let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_EXPLORER, w!("Show in Explorer"));
     }
     if item.running.is_some() {
@@ -2632,25 +2860,52 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
         return;
     }
 
+    if id >= BASE_PROFILE && id < BASE_PROFILE + detected_profiles.len() {
+        let chosen = &detected_profiles[id - BASE_PROFILE];
+        let existing_hwnd = DOCK.with(|d| {
+            let guard = d.borrow();
+            let s = guard.as_ref()?;
+            for it in &s.items {
+                if it
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.spec.matches(&chosen.spec))
+                {
+                    if let Some(app) = &it.running {
+                        if let Some(&w) = app
+                            .windows
+                            .iter()
+                            .find(|&&w| !IsIconic(w).as_bool())
+                            .or_else(|| app.windows.first())
+                        {
+                            return Some(w);
+                        }
+                    }
+                }
+            }
+            None
+        });
+        if let Some(target_hwnd) = existing_hwnd {
+            activate::activate(target_hwnd);
+        } else {
+            browser_profiles::launch_profile(&chosen.spec, false);
+        }
+        return;
+    }
+
     match id {
         CMD_OPEN => {
             if let Some(p) = &item.pinned_path {
-                crate::launcher::open(p);
+                launch_dock_target(p, false);
             }
         }
         CMD_NEW_WINDOW => {
             if let Some(target) = launch_target {
-                crate::launcher::open(&target);
+                launch_dock_target(&target, true);
             }
         }
         CMD_SHOW_EXPLORER => {
-            let exe = item
-                .running
-                .as_ref()
-                .map(|a| a.exe.clone())
-                .or(item.pinned_path.clone())
-                .unwrap_or_default();
-            if !exe.is_empty() {
+            if let Some(exe) = explorer_target {
                 crate::launcher::reveal_in_explorer(&exe);
             }
         }
@@ -2751,6 +3006,9 @@ unsafe fn show_context_menu(hwnd: HWND, sx: i32, sy: i32, item: DockItem) {
 }
 
 fn friendly_pinned_name(path: &str) -> String {
+    if let Some(lbl) = browser_profiles::pinned_profile_label(path) {
+        return lbl;
+    }
     let low = path.to_ascii_lowercase();
     if low.ends_with("explorer.exe") {
         return "Explorer".to_string();
@@ -2942,31 +3200,31 @@ mod tests {
     fn running_app_click_restores_minimized_foreground_window() {
         // Single active non-minimized foreground window -> minimize
         assert_eq!(
-            decide_running_app_click(&[(true, false)]),
+            decide_running_app_click(&[(100, true, false)]),
             RunningClickDecision::MinimizeAll
         );
 
         // Single minimized window still reported as foreground -> restore (bug case)
         assert_eq!(
-            decide_running_app_click(&[(true, true)]),
+            decide_running_app_click(&[(100, true, true)]),
             RunningClickDecision::ActivateIndex(0)
         );
 
         // Single minimized non-foreground window -> restore
         assert_eq!(
-            decide_running_app_click(&[(false, true)]),
+            decide_running_app_click(&[(100, false, true)]),
             RunningClickDecision::ActivateIndex(0)
         );
 
         // Multi-window app with all windows minimized and one still foreground -> restore first
         assert_eq!(
-            decide_running_app_click(&[(true, true), (false, true)]),
+            decide_running_app_click(&[(100, true, true), (200, false, true)]),
             RunningClickDecision::ActivateIndex(0)
         );
 
         // Multi-window app not foreground where first is minimized and second is visible -> activate visible
         assert_eq!(
-            decide_running_app_click(&[(false, true), (false, false)]),
+            decide_running_app_click(&[(100, false, true), (200, false, false)]),
             RunningClickDecision::ActivateIndex(1)
         );
 
@@ -2975,13 +3233,57 @@ mod tests {
     }
 
     #[test]
+    fn running_app_click_cycles_multiple_windows_in_stable_order() {
+        // 2 windows with one foreground cycles to the other instead of minimizing all
+        assert_eq!(
+            decide_running_app_click(&[(100, true, false), (200, false, false)]),
+            RunningClickDecision::ActivateIndex(1)
+        );
+        assert_eq!(
+            decide_running_app_click(&[(200, true, false), (100, false, false)]),
+            RunningClickDecision::ActivateIndex(1)
+        );
+
+        // 3 windows cycle 100 -> 200 -> 300 -> 100 even as Z-order puts active HWND at index 0
+        let step1 = decide_running_app_click(&[
+            (100, true, false),
+            (300, false, false),
+            (200, false, false),
+        ]);
+        assert_eq!(step1, RunningClickDecision::ActivateIndex(2)); // hwnd 200
+
+        let step2 = decide_running_app_click(&[
+            (200, true, false),
+            (100, false, false),
+            (300, false, false),
+        ]);
+        assert_eq!(step2, RunningClickDecision::ActivateIndex(2)); // hwnd 300
+
+        let step3 = decide_running_app_click(&[
+            (300, true, false),
+            (200, false, false),
+            (100, false, false),
+        ]);
+        assert_eq!(step3, RunningClickDecision::ActivateIndex(2)); // hwnd 100
+    }
+
+    #[test]
+    fn running_dot_count_clamps_between_one_and_three() {
+        assert_eq!(running_dot_count(0), 1);
+        assert_eq!(running_dot_count(1), 1);
+        assert_eq!(running_dot_count(2), 2);
+        assert_eq!(running_dot_count(3), 3);
+        assert_eq!(running_dot_count(5), 3);
+    }
+
+    #[test]
     fn running_click_with_shift_opens_new_window() {
         assert_eq!(
-            decide_running_click_with_shift(true, &[(true, false)]),
+            decide_running_click_with_shift(true, &[(100, true, false)]),
             RunningClickDecision::NewWindow
         );
         assert_eq!(
-            decide_running_click_with_shift(true, &[(false, true)]),
+            decide_running_click_with_shift(true, &[(100, false, true)]),
             RunningClickDecision::NewWindow
         );
         assert_eq!(
@@ -2989,7 +3291,7 @@ mod tests {
             RunningClickDecision::None
         );
         assert_eq!(
-            decide_running_click_with_shift(false, &[(true, false)]),
+            decide_running_click_with_shift(false, &[(100, true, false)]),
             RunningClickDecision::MinimizeAll
         );
     }
@@ -3072,5 +3374,55 @@ mod tests {
         ));
         assert_eq!(pinned, vec!["a.exe", "b.exe", "d.lnk", "c.exe"]);
         assert!(!insert_dropped_pins(&mut pinned, &["b.exe".into()], 0));
+    }
+
+    #[test]
+    fn merge_running_entries_collapses_same_profile_and_dedupes_hwnds() {
+        let exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let make_app = |key: &str, raw_hwnds: &[isize]| AppGroup {
+            key: key.into(),
+            aumid: Some(key.into()),
+            exe: exe.into(),
+            name: "Google Chrome".into(),
+            windows: raw_hwnds
+                .iter()
+                .map(|&h| HWND(h as *mut core::ffi::c_void))
+                .collect(),
+            relaunch_command: None,
+            relaunch_display_name: None,
+            relaunch_icon: None,
+        };
+        let make_prof = |profile_id: &str| DockProfileResolution {
+            spec: ProfilePinSpec {
+                engine: browser_profiles::BrowserEngine::Chromium,
+                exe: exe.into(),
+                profile_id: profile_id.into(),
+                user_data_dir: None,
+                kind: browser_profiles::ProfileKind::Regular,
+            },
+            browser_name: "Google Chrome".into(),
+            profile_name: profile_id.into(),
+            show_profile_identity: true,
+            badge: browser_profiles::ProfileBadgeSpec {
+                kind: browser_profiles::ProfileKind::Regular,
+                display_name: profile_id.into(),
+                avatar_path: None,
+                avatar_mtime: 0,
+                color_rgba: [10, 132, 255, 255],
+            },
+            tooltip_label: format!("Google Chrome — {profile_id}"),
+        };
+
+        let merged = merge_running_entries(vec![
+            (make_app("aumid:chrome.default", &[1, 2]), Some(make_prof("Default"))),
+            (make_app("exe:chrome.exe", &[2, 3]), Some(make_prof("Default"))),
+            (make_app("aumid:chrome.profile1", &[4]), Some(make_prof("Profile 1"))),
+            (make_app("aumid:chrome.picker", &[5]), None),
+        ]);
+        assert_eq!(merged.len(), 3);
+        let default_raw: Vec<isize> = merged[0].0.windows.iter().map(|h| h.0 as isize).collect();
+        assert_eq!(default_raw, vec![1, 2, 3]);
+        assert_eq!(merged[1].0.windows.len(), 1);
+        assert_eq!(merged[2].0.windows.len(), 1);
     }
 }

@@ -2,7 +2,7 @@ use crate::msg::{INJECT_MAGIC, WM_APP_SYSCTRL_UPDATED};
 use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -3415,6 +3415,7 @@ fn friendly_media_source(aumid: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     let known: &[(&str, &str)] = &[
         ("spotify", "Spotify"),
+        ("helium", "Helium"),
         ("chrome", "Chrome"),
         ("msedge", "Edge"),
         ("microsoftedge", "Edge"),
@@ -3457,6 +3458,16 @@ fn friendly_media_source(aumid: &str) -> String {
         return "Arc".to_string();
     }
 
+    if let Some(entry) = crate::appindex::apps_snapshot()
+        .into_iter()
+        .find(|e| e.parsing.eq_ignore_ascii_case(trimmed))
+    {
+        let name = entry.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+
     let base = if let Some((pkg, app)) = trimmed.split_once('!') {
         let app_trim = app.trim();
         if !app_trim.is_empty() && !app_trim.eq_ignore_ascii_case("app") {
@@ -3473,7 +3484,8 @@ fn friendly_media_source(aumid: &str) -> String {
         .unwrap_or(base);
     let tail = no_ext
         .rsplit(['.', '\\', '/'])
-        .find(|s| !s.is_empty())
+        .find(|s| !s.is_empty() && !is_opaque_aumid_hash(s))
+        .or_else(|| no_ext.rsplit(['.', '\\', '/']).find(|s| !s.is_empty()))
         .unwrap_or(no_ext)
         .trim();
     if tail.is_empty() {
@@ -3486,6 +3498,15 @@ fn friendly_media_source(aumid: &str) -> String {
         }
         _ => tail.to_string(),
     }
+}
+
+fn is_opaque_aumid_hash(seg: &str) -> bool {
+    seg.len() >= 16
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && seg.bytes().any(|b| b.is_ascii_digit())
+        && seg.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 fn timeline_to_secs(start_100ns: i64, end_100ns: i64, pos_100ns: i64) -> (f64, f64) {
@@ -3505,6 +3526,29 @@ fn secs_to_100ns(secs: f64) -> i64 {
         return 0;
     }
     (secs * 10_000_000.0).round().clamp(0.0, i64::MAX as f64) as i64
+}
+
+fn compute_relative_seek_target(
+    pos_secs: f64,
+    dur_secs: f64,
+    playing: bool,
+    timeline_updated_ms: u64,
+    now_ms: u64,
+    delta_secs: f64,
+) -> Option<f64> {
+    if !dur_secs.is_finite() || dur_secs <= 0.0 {
+        return None;
+    }
+    let mut live = if pos_secs.is_finite() {
+        pos_secs.max(0.0)
+    } else {
+        0.0
+    };
+    if playing && timeline_updated_ms > 0 {
+        live += now_ms.saturating_sub(timeline_updated_ms) as f64 / 1000.0;
+    }
+    live = live.clamp(0.0, dur_secs);
+    Some((live + delta_secs).clamp(0.0, dur_secs))
 }
 
 fn fit_artwork_dims(src_w: u32, src_h: u32, max_dim: u32) -> Option<(u32, u32)> {
@@ -3797,6 +3841,43 @@ fn enumerate_smtc_sessions(
     out
 }
 
+// Re-decode on MediaPropertiesChanged so late-arriving thumbnails replace browser placeholder icons.
+fn resolve_media_art<F>(
+    cached_key: &mut Option<(String, String, String)>,
+    cached_art: &mut Option<MediaArtwork>,
+    art_gen: &mut u64,
+    key: (String, String, String),
+    force_refresh: bool,
+    decode: F,
+) -> Option<MediaArtwork>
+where
+    F: FnOnce(u64) -> Option<MediaArtwork>,
+{
+    let same_key = cached_key.as_ref() == Some(&key);
+    if same_key && !force_refresh && cached_art.is_some() {
+        return cached_art.clone();
+    }
+    let decoded = decode(*art_gen + 1);
+    let art = match (decoded, cached_art.as_ref()) {
+        (Some(next), Some(prev))
+            if same_key
+                && next.width == prev.width
+                && next.height == prev.height
+                && next.rgba == prev.rgba =>
+        {
+            Some(prev.clone())
+        }
+        (Some(next), _) => {
+            *art_gen = next.gen;
+            Some(next)
+        }
+        (None, _) => None,
+    };
+    *cached_key = Some(key);
+    *cached_art = art.clone();
+    art
+}
+
 struct MediaWatcher {
     mgr: Option<GlobalSystemMediaTransportControlsSessionManager>,
     mgr_token: Option<EventRegistrationToken>,
@@ -3805,6 +3886,7 @@ struct MediaWatcher {
     playback_token: Option<EventRegistrationToken>,
     timeline_token: Option<EventRegistrationToken>,
     tx: Arc<Mutex<Sender<Cmd>>>,
+    props_dirty: Arc<AtomicBool>,
     art_key: Option<(String, String, String)>,
     art_cache: Option<MediaArtwork>,
     art_gen: u64,
@@ -3820,6 +3902,7 @@ impl MediaWatcher {
             playback_token: None,
             timeline_token: None,
             tx: Arc::new(Mutex::new(tx)),
+            props_dirty: Arc::new(AtomicBool::new(false)),
             art_key: None,
             art_cache: None,
             art_gen: 0,
@@ -3843,7 +3926,9 @@ impl MediaWatcher {
             return;
         };
         let tx = Arc::clone(&self.tx);
+        let dirty = Arc::clone(&self.props_dirty);
         let handler = TypedEventHandler::new(move |_, _| {
+            dirty.store(true, Ordering::Release);
             Self::send_refresh(&tx);
             Ok(())
         });
@@ -3888,7 +3973,9 @@ impl MediaWatcher {
         self.detach_session();
         if let Some(session) = next {
             let tx_p = Arc::clone(&self.tx);
+            let dirty = Arc::clone(&self.props_dirty);
             let h_props = TypedEventHandler::new(move |_, _| {
+                dirty.store(true, Ordering::Release);
                 Self::send_refresh(&tx_p);
                 Ok(())
             });
@@ -3936,6 +4023,7 @@ impl MediaWatcher {
     }
 
     fn refresh(&mut self) {
+        let props_dirty = self.props_dirty.swap(false, Ordering::AcqRel);
         self.ensure_manager();
         let prefs = read_media_prefs();
         let entries = self
@@ -4019,19 +4107,18 @@ impl MediaWatcher {
             .unwrap_or_default();
 
         let key = (title.clone(), artist.clone(), album.clone());
-        let art = if self.art_key.as_ref() == Some(&key) && self.art_cache.is_some() {
-            self.art_cache.clone()
-        } else {
-            let decoded = selected_props
-                .as_ref()
-                .and_then(|p| decode_media_thumbnail(p, self.art_gen + 1));
-            if let Some(ref a) = decoded {
-                self.art_gen = a.gen;
-            }
-            self.art_key = Some(key);
-            self.art_cache = decoded.clone();
-            decoded
-        };
+        let art = resolve_media_art(
+            &mut self.art_key,
+            &mut self.art_cache,
+            &mut self.art_gen,
+            key,
+            props_dirty,
+            |next_gen| {
+                selected_props
+                    .as_ref()
+                    .and_then(|p| decode_media_thumbnail(p, next_gen))
+            },
+        );
 
         let playing = info.playing;
         let shuffle = session_shuffle_active(session);
@@ -4066,10 +4153,10 @@ impl MediaWatcher {
         }
     }
 
-    fn seek(&mut self, position_secs: f64) {
-        let Some(session) = self.resolve_selected_session() else {
-            return;
-        };
+    fn seek_session(
+        session: &GlobalSystemMediaTransportControlsSession,
+        position_secs: f64,
+    ) -> bool {
         let target_ticks = secs_to_100ns(position_secs);
         let start_ticks = session
             .GetTimelineProperties()
@@ -4081,8 +4168,61 @@ impl MediaWatcher {
         } else {
             target_ticks
         };
-        if let Ok(op) = session.TryChangePlaybackPositionAsync(req_ticks) {
-            let _ = op.get();
+        session
+            .TryChangePlaybackPositionAsync(req_ticks)
+            .ok()
+            .and_then(|op| op.get().ok())
+            .unwrap_or(false)
+    }
+
+    fn seek(&mut self, position_secs: f64) {
+        let Some(session) = self.resolve_selected_session() else {
+            return;
+        };
+        let _ = Self::seek_session(&session, position_secs);
+    }
+
+    fn seek_relative(
+        &self,
+        session: &GlobalSystemMediaTransportControlsSession,
+        delta_secs: f64,
+    ) -> bool {
+        let now_ms = unsafe { GetTickCount64() };
+        let (mut pos, mut dur, playing, updated_ms) = snap_arc()
+            .lock()
+            .map(|s| {
+                (
+                    s.media_position_secs,
+                    s.media_duration_secs,
+                    s.media_playing,
+                    s.media_timeline_updated_ms,
+                )
+            })
+            .unwrap_or((0.0, 0.0, false, 0));
+        if !dur.is_finite() || dur <= 0.0 {
+            if let Some((tp, td)) = session.GetTimelineProperties().ok().and_then(|tl| {
+                let start = tl.StartTime().ok()?.Duration;
+                let end = tl.EndTime().ok()?.Duration;
+                let p = tl.Position().ok()?.Duration;
+                Some(timeline_to_secs(start, end, p))
+            }) {
+                pos = tp;
+                dur = td;
+            }
+        }
+        let Some(target) =
+            compute_relative_seek_target(pos, dur, playing, updated_ms, now_ms, delta_secs)
+        else {
+            return false;
+        };
+        if Self::seek_session(session, target) {
+            if let Ok(mut s) = snap_arc().lock() {
+                s.media_position_secs = target;
+                s.media_timeline_updated_ms = now_ms;
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -4105,13 +4245,41 @@ impl MediaWatcher {
             false
         } else {
             self.resolve_selected_session()
-                .and_then(|session| {
-                    let res = match action {
-                        MediaAction::Prev => session.TrySkipPreviousAsync().ok()?.get().ok()?,
-                        MediaAction::PlayPause => session.TryTogglePlayPauseAsync().ok()?.get().ok()?,
-                        MediaAction::Next => session.TrySkipNextAsync().ok()?.get().ok()?,
-                    };
-                    Some(res)
+                .map(|session| {
+                    let controls = session.GetPlaybackInfo().ok().and_then(|pi| pi.Controls().ok());
+                    match action {
+                        MediaAction::PlayPause => session
+                            .TryTogglePlayPauseAsync()
+                            .ok()
+                            .and_then(|op| op.get().ok())
+                            .unwrap_or(false),
+                        MediaAction::Prev => {
+                            let prev_enabled = controls
+                                .as_ref()
+                                .and_then(|c| c.IsPreviousEnabled().ok())
+                                .unwrap_or(true);
+                            let skipped = prev_enabled
+                                && session
+                                    .TrySkipPreviousAsync()
+                                    .ok()
+                                    .and_then(|op| op.get().ok())
+                                    .unwrap_or(false);
+                            skipped || self.seek_relative(&session, -10.0)
+                        }
+                        MediaAction::Next => {
+                            let next_enabled = controls
+                                .as_ref()
+                                .and_then(|c| c.IsNextEnabled().ok())
+                                .unwrap_or(true);
+                            let skipped = next_enabled
+                                && session
+                                    .TrySkipNextAsync()
+                                    .ok()
+                                    .and_then(|op| op.get().ok())
+                                    .unwrap_or(false);
+                            skipped || self.seek_relative(&session, 10.0)
+                        }
+                    }
                 })
                 .unwrap_or(false)
         };
@@ -4478,6 +4646,40 @@ mod tests {
         assert_eq!(friendly_media_source("TheBrowserCompany.Arc_ttt1ap7aakyb4!App"), "Arc");
         assert_eq!(friendly_media_source("Microsoft.Search!App"), "Search");
         assert_eq!(friendly_media_source("com.example.myplayer.exe"), "Myplayer");
+        assert_eq!(
+            friendly_media_source("Helium.FSE4INAFOYZ63RQ5YC446OHOTU"),
+            "Helium"
+        );
+        assert_eq!(
+            friendly_media_source("Thorium.FSE4INAFOYZ63RQ5YC446OHOTU"),
+            "Thorium"
+        );
+    }
+
+    #[test]
+    fn compute_relative_seek_target_cases() {
+        // Playing: live pos = 100 + 5 = 105, +10 = 115
+        assert_eq!(
+            compute_relative_seek_target(100.0, 200.0, true, 1_000, 6_000, 10.0),
+            Some(115.0)
+        );
+        // Paused: ignores elapsed time
+        assert_eq!(
+            compute_relative_seek_target(100.0, 200.0, false, 1_000, 6_000, -10.0),
+            Some(90.0)
+        );
+        // Clamps to 0.0 and dur
+        assert_eq!(
+            compute_relative_seek_target(4.0, 200.0, false, 0, 0, -10.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_relative_seek_target(195.0, 200.0, false, 0, 0, 10.0),
+            Some(200.0)
+        );
+        // Zero/NaN duration returns None
+        assert_eq!(compute_relative_seek_target(10.0, 0.0, true, 0, 5_000, 10.0), None);
+        assert_eq!(compute_relative_seek_target(10.0, f64::NAN, true, 0, 5_000, 10.0), None);
     }
 
     #[test]
@@ -4614,5 +4816,52 @@ mod tests {
             select_media_session_index(&dup_pref, None, "Chrome", false),
             Some(1)
         );
+    }
+
+    #[test]
+    fn resolve_media_art_refreshes_late_thumbnail_and_dedupes_identical_pixels() {
+        let make_art = |byte: u8, gen: u64| MediaArtwork {
+            width: 1,
+            height: 1,
+            rgba: Arc::new(vec![byte, byte, byte, 255]),
+            accent_rgb: [byte, byte, byte],
+            gen,
+        };
+        let key = ("Video".to_string(), "Channel".to_string(), String::new());
+        let mut cached_key = None;
+        let mut cached_art = None;
+        let mut art_gen = 0;
+
+        // 1. Initial load caches placeholder (e.g. browser app icon).
+        let a1 = resolve_media_art(&mut cached_key, &mut cached_art, &mut art_gen, key.clone(), true, |g| {
+            Some(make_art(10, g))
+        })
+        .unwrap();
+        assert_eq!((a1.gen, a1.rgba[0]), (1, 10));
+
+        // 2. Timeline refresh (force_refresh=false) hits cache without re-decoding.
+        let mut decoded = false;
+        let a2 = resolve_media_art(&mut cached_key, &mut cached_art, &mut art_gen, key.clone(), false, |g| {
+            decoded = true;
+            Some(make_art(99, g))
+        })
+        .unwrap();
+        assert!(!decoded);
+        assert_eq!((a2.gen, a2.rgba[0]), (1, 10));
+
+        // 3. Spurious MediaPropertiesChanged with identical pixels preserves gen.
+        let a3 = resolve_media_art(&mut cached_key, &mut cached_art, &mut art_gen, key.clone(), true, |g| {
+            Some(make_art(10, g))
+        })
+        .unwrap();
+        assert_eq!((a3.gen, a3.rgba[0]), (1, 10));
+
+        // 4. Late-arriving real thumbnail with same (title, artist, album) replaces placeholder and bumps gen.
+        let a4 = resolve_media_art(&mut cached_key, &mut cached_art, &mut art_gen, key, true, |g| {
+            Some(make_art(200, g))
+        })
+        .unwrap();
+        assert_eq!((a4.gen, a4.rgba[0]), (2, 200));
+        assert_eq!(art_gen, 2);
     }
 }

@@ -47,7 +47,8 @@ fn resolve_font_candidates(names: &[&str]) -> Vec<PathBuf> {
             out.push(user_fonts.join(name));
         }
     }
-    let sys_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let sys_fonts = PathBuf::from(sys_root).join("Fonts");
     for name in names {
         out.push(sys_fonts.join(name));
     }
@@ -81,9 +82,7 @@ fn fonts() -> &'static FontSet {
             "segoeuib.ttf",
             "arialbd.ttf",
         ])
-        .unwrap_or_else(|| {
-            load_font(&["segoeui.ttf", "arial.ttf"]).expect("Failed to load fallback font")
-        });
+        .unwrap_or_else(|| regular.clone());
 
         let icons = load_font(&["SegoeIcons.ttf", "segmdl2.ttf"]);
 
@@ -114,7 +113,7 @@ where
         px_tenths: (px * 10.0).round().max(1.0) as u32,
         kind,
     };
-    let mut guard = cache.lock().unwrap();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.contains_key(&key) && guard.len() >= MAX_GLYPH_CACHE {
         guard.clear();
     }

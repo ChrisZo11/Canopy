@@ -76,6 +76,37 @@ pub fn get_icon(parsing_path: &str, fallback_name: &str) -> Pixmap {
     (*get_icon_rc(parsing_path, fallback_name)).clone()
 }
 
+/// Load a shell icon from `parsing_path`, falling back to `fallback_exe` before using a letter box.
+pub fn get_icon_with_fallback_rc(
+    parsing_path: &str,
+    fallback_exe: &str,
+    fallback_name: &str,
+) -> Rc<Pixmap> {
+    let key = format!("{parsing_path}|{fallback_exe}").to_ascii_lowercase();
+    if let Some(existing) = ICON_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return existing;
+    }
+
+    let pixmap = Rc::new(
+        load_shell_icon(parsing_path, 128)
+            .or_else(|| {
+                (!fallback_exe.is_empty() && !fallback_exe.eq_ignore_ascii_case(parsing_path))
+                    .then(|| load_shell_icon(fallback_exe, 128))
+                    .flatten()
+            })
+            .unwrap_or_else(|| make_fallback_icon(fallback_name, 128)),
+    );
+
+    ICON_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_ICON_CACHE {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&pixmap));
+    });
+    pixmap
+}
+
 /// Load a user-chosen custom icon image (`.png`, `.ico`, `.jpg`, `.webp`, `.bmp`, ...)
 /// with fallback to the app's default icon if the custom image cannot be loaded.
 pub fn get_custom_icon_rc(
@@ -158,11 +189,81 @@ pub fn clear_cache() {
     DOCK_SCALED_ICON_CACHE.with(|c| c.borrow_mut().clear());
     EXE_ICON_CACHE.with(|c| c.borrow_mut().clear());
     MENUBAR_ICON_CACHE.with(|c| c.borrow_mut().clear());
+    crate::browser_profiles::clear_icon_cache();
 }
 
 /// Public wrapper around `load_custom_image` for loading PNG/ICO/image files into a square `Pixmap`.
 pub fn load_image_file_pixmap(image_path: &str, size: u32) -> Option<Pixmap> {
     load_custom_image(image_path, size)
+}
+
+/// Loads an avatar image (including extensionless PNGs) and center-crops it to fill `size x size`.
+pub fn load_avatar_square(image_path: &str, size: u32) -> Option<Pixmap> {
+    if image_path.is_empty() || size == 0 {
+        return None;
+    }
+    let mut header = [0u8; 8];
+    let is_png = std::fs::File::open(image_path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .is_ok()
+        && header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let raw = if is_png {
+        Pixmap::load_png(image_path).ok()?
+    } else {
+        load_custom_image(image_path, size.max(64))?
+    };
+    cover_crop_square(&raw, size)
+}
+
+fn cover_crop_square(src: &Pixmap, target: u32) -> Option<Pixmap> {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 || target == 0 {
+        return None;
+    }
+    let crop = sw.min(sh);
+    let cx = (sw - crop) / 2;
+    let cy = (sh - crop) / 2;
+    let mut cropped = Pixmap::new(crop, crop)?;
+    if sw == crop && sh == crop {
+        cropped.data_mut().copy_from_slice(src.data());
+    } else {
+        let src_data = src.data();
+        let dst_data = cropped.data_mut();
+        let sw_u = sw as usize;
+        let crop_u = crop as usize;
+        let cx_u = cx as usize;
+        let cy_u = cy as usize;
+        let row_bytes = crop_u * 4;
+        for y in 0..crop_u {
+            let src_off = ((cy_u + y) * sw_u + cx_u) * 4;
+            let dst_off = y * row_bytes;
+            dst_data[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src_data[src_off..src_off + row_bytes]);
+        }
+    }
+    if crop == target {
+        return Some(cropped);
+    }
+    if crop > target {
+        return downsample_pixmap_area(&cropped, target, target);
+    }
+    let mut out = Pixmap::new(target, target)?;
+    let scale = target as f32 / crop as f32;
+    out.draw_pixmap(
+        0,
+        0,
+        cropped.as_ref(),
+        &PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        },
+        Transform::from_scale(scale, scale),
+        None,
+    );
+    Some(out)
 }
 
 fn color_to_rgba8(c: Color) -> [u8; 4] {
@@ -249,7 +350,7 @@ fn build_auto_mono_mask(src: &Pixmap) -> Vec<f32> {
 
     // 1. Unpremultiply RGBA pixels into 0..1 space.
     let mut rgba = vec![[0.0_f32; 4]; count];
-    for (i, px) in data.chunks_exact(4).enumerate() {
+    for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
         let a = px[3] as f32 / 255.0;
         if px[3] == 0 {
             continue;
@@ -442,7 +543,7 @@ pub fn render_menubar_tray_icon(
                 let fg_g = fg_color.green();
                 let fg_b = fg_color.blue();
                 let fg_a = fg_color.alpha();
-                for (m, out) in mask.iter().zip(pm.data_mut().chunks_exact_mut(4)) {
+                for (m, out) in mask.iter().zip(pm.data_mut().as_chunks_mut::<4>().0) {
                     let a = (*m * fg_a).clamp(0.0, 1.0);
                     let a_u8 = (a * 255.0).round() as u8;
                     out[0] = ((fg_r * a * 255.0).round() as u8).min(a_u8);
@@ -792,14 +893,16 @@ fn load_shell_icon_with_flags(path: &str, size: i32, flags: SIIGBF) -> Option<Pi
 }
 
 unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP, w: u32, h: u32) -> Option<Pixmap> {
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(h as i32), // top-down
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -821,7 +924,7 @@ unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP, w: u32, h: u32) -> Option<Pixmap> {
 
     let mut all_alpha_zero = true;
     let mut has_straight_alpha = false;
-    for px in buf.chunks_exact(4) {
+    for px in buf.as_chunks::<4>().0 {
         let a = px[3];
         if a != 0 {
             all_alpha_zero = false;
@@ -833,7 +936,7 @@ unsafe fn hbitmap_to_pixmap(hbmp: HBITMAP, w: u32, h: u32) -> Option<Pixmap> {
 
     let mut pixmap = Pixmap::new(w, h)?;
     let dst = pixmap.data_mut();
-    for (src, out) in buf.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (src, out) in buf.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
         // BGRA -> premultiplied RGBA
         let b = src[0];
         let g = src[1];
@@ -894,7 +997,7 @@ mod tests {
     #[test]
     fn downsample_preserves_solid_and_premultiplied_invariants() {
         let mut src = Pixmap::new(128, 128).unwrap();
-        for px in src.data_mut().chunks_exact_mut(4) {
+        for px in src.data_mut().as_chunks_mut::<4>().0 {
             px[0] = 120;
             px[1] = 60;
             px[2] = 30;
@@ -903,8 +1006,8 @@ mod tests {
         let dst = downsample_pixmap_area(&src, 24, 24).unwrap();
         assert_eq!(dst.width(), 24);
         assert_eq!(dst.height(), 24);
-        for px in dst.data().chunks_exact(4) {
-            assert_eq!(px, [120, 60, 30, 200]);
+        for px in dst.data().as_chunks::<4>().0 {
+            assert_eq!(*px, [120, 60, 30, 200]);
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
     }
@@ -947,7 +1050,7 @@ mod tests {
     #[test]
     fn fit_pixmap_square_centers_non_square_images() {
         let mut landscape = Pixmap::new(8, 4).unwrap();
-        for px in landscape.data_mut().chunks_exact_mut(4) {
+        for px in landscape.data_mut().as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 200, 0, 255]);
         }
         let sq = fit_pixmap_square(&landscape, 4).unwrap();
@@ -958,7 +1061,7 @@ mod tests {
         assert_eq!(&sq.data()[4 * 4..4 * 4 + 4], &[0, 200, 0, 255]);
 
         let mut portrait = Pixmap::new(2, 4).unwrap();
-        for px in portrait.data_mut().chunks_exact_mut(4) {
+        for px in portrait.data_mut().as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[50, 100, 150, 255]);
         }
         let sq_up = fit_pixmap_square(&portrait, 8).unwrap();
@@ -1009,7 +1112,7 @@ mod tests {
         let out = render_menubar_tray_icon(&src, 16, fg, None, TrayIconStyle::AutoMono);
         // Corner and border must become transparent
         assert_eq!(out.data()[3], 0);
-        let border_px = ((0 * 16 + 8) * 4) as usize;
+        let border_px = 8 * 4;
         assert_eq!(out.data()[border_px + 3], 0);
         // Inner emblem remains opaque and tinted to fg
         let c = ((8 * 16 + 8) * 4) as usize;

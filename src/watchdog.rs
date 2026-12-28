@@ -14,7 +14,7 @@ pub fn run_watchdog(pid: u32) {
             let _ = CloseHandle(handle);
         }
     }
-    let restored = taskbar::restore_from_runtime_file();
+    let restored = taskbar::restore_from_runtime_file_for_pid(pid);
     log::info!("Watchdog exiting (pid {pid} ended, restored={restored})");
 }
 

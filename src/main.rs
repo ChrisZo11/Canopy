@@ -5,6 +5,7 @@ mod activate;
 mod appindex;
 mod applemenu;
 mod appmenu;
+mod browser_profiles;
 mod config;
 mod crash;
 mod dock;
@@ -187,7 +188,7 @@ fn main() {
     match mode {
         Some("--restore") => {
             init_logging();
-            let restored = taskbar::restore_from_runtime_file();
+            let restored = taskbar::force_restore();
             log::info!("Manual --restore completed (restored={restored})");
         }
         Some("--watchdog") => {
@@ -256,15 +257,26 @@ fn run_shell(demo: DemoMode) {
     init_logging();
     log::info!("Canopy starting");
 
-    unsafe {
+    let com_ok = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() {
+            log::warn!("CoInitializeEx failed: {hr:?}");
+        }
+        hr.is_ok()
+    };
 
     let mutex_handle = unsafe { CreateMutexW(None, false, w!("Local\\Canopy.Instance")) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         log::warn!("Another Canopy instance is already running; exiting");
-        unsafe { CoUninitialize() };
+        unsafe {
+            if let Ok(h) = mutex_handle {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
         return;
     }
 
@@ -281,7 +293,14 @@ fn run_shell(demo: DemoMode) {
         Ok(h) => h,
         Err(e) => {
             log::error!("Failed to create core window: {e}");
-            unsafe { CoUninitialize() };
+            unsafe {
+                if let Ok(h) = mutex_handle {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                }
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
             return;
         }
     };
@@ -291,12 +310,14 @@ fn run_shell(demo: DemoMode) {
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Release,
         );
-        let _ = RegisterHotKey(
+        if let Err(e) = RegisterHotKey(
             core_hwnd,
             HOTKEY_EMERGENCY_QUIT,
             MOD_CONTROL | MOD_ALT | MOD_SHIFT,
             b'Q' as u32,
-        );
+        ) {
+            log::warn!("RegisterHotKey(Ctrl+Alt+Shift+Q) failed: {e}");
+        }
         let _ = SetTimer(core_hwnd, TIMER_CONFIG_POLL, 2000, None);
     }
 
@@ -375,7 +396,7 @@ fn run_shell(demo: DemoMode) {
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -407,7 +428,9 @@ fn run_shell(demo: DemoMode) {
         if let Ok(h) = mutex_handle {
             let _ = windows::Win32::Foundation::CloseHandle(h);
         }
-        CoUninitialize();
+        if com_ok {
+            CoUninitialize();
+        }
     }
     log::info!("Canopy exited cleanly");
 }
@@ -707,7 +730,7 @@ unsafe extern "system" fn core_wndproc(
             if lparam.0 != 0 {
                 let ptr = lparam.0 as *const u16;
                 let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 64 {
+                while len < 64 && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
@@ -729,7 +752,12 @@ unsafe extern "system" fn core_wndproc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            menubar::on_display_changed();
             notch::on_display_changed();
+            let cfg = CORE.with(|c| c.borrow().as_ref().map(|st| st.cfg.clone()));
+            if let Some(cfg) = cfg {
+                dock::apply_config(&cfg);
+            }
             LRESULT(0)
         }
         WM_APP_QUIT | WM_CLOSE => {
@@ -829,13 +857,20 @@ fn sync_fullscreen_zorder() {
 }
 
 pub fn update_core_config(cfg: Config) {
-    CORE.with(|c| {
+    let hwnd = CORE.with(|c| {
         if let Ok(mut guard) = c.try_borrow_mut() {
             if let Some(s) = guard.as_mut() {
                 s.cfg = cfg;
+                return Some(s.hwnd);
             }
         }
+        None
     });
+    if let Some(h) = hwnd {
+        unsafe {
+            let _ = PostMessageW(h, WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 #[cfg(test)]

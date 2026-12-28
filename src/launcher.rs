@@ -29,6 +29,12 @@ pub fn open_with_files(target: impl AsRef<OsStr>, files: &[String]) {
     open_with_args(target.as_ref(), Some(OsStr::new(&args)));
 }
 
+/// Opens `target` with a pre-formatted Windows command-line argument string.
+pub fn open_with_raw_args(target: impl AsRef<OsStr>, raw_args: &str) {
+    let args = (!raw_args.trim().is_empty()).then(|| OsStr::new(raw_args));
+    open_with_args(target.as_ref(), args);
+}
+
 /// Formats file paths using Windows `CommandLineToArgvW` quoting rules.
 pub(crate) fn format_file_args(files: &[String]) -> String {
     let mut parts = Vec::with_capacity(files.len());

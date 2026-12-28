@@ -1,10 +1,12 @@
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
-use windows::core::{w, Interface, HRESULT};
+use windows::core::{Interface, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, FILETIME, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    BOOL, CloseHandle, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -12,11 +14,22 @@ use windows::Win32::Media::Audio::{
     AudioSessionStateInactive, ERole, IAudioSessionControl2, IAudioSessionManager2,
     IMMDeviceEnumerator, MMDeviceEnumerator,
 };
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+use windows::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_TABLE2,
 };
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
@@ -24,22 +37,24 @@ use windows::Win32::System::Threading::{
     GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SystemParametersInfoW,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    ChangeWindowMessageFilterEx, EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, MB_ICONASTERISK, MSGFLT_ALLOW, WM_DROPFILES,
 };
 
 const MIC_FLAG_AVAILABLE: u8 = 0x01;
 const MIC_FLAG_MUTED: u8 = 0x02;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+pub const MAX_DISK_DRIVES: usize = 8;
+const DRIVE_FIXED_TYPE: u32 = 3;
+const NET_MAX_DELTA_MS: u64 = 5_000;
 
 static MIC_STATE: AtomicU8 = AtomicU8::new(0);
 static VITALS: Mutex<VitalsState> = Mutex::new(VitalsState {
     prev_cpu: None,
+    prev_net: None,
+    disk_tick: 0,
     cached: VitalsSnapshot {
         cpu_pct: 0.0,
         ram_pct: 0.0,
@@ -49,6 +64,16 @@ static VITALS: Mutex<VitalsState> = Mutex::new(VitalsState {
         disk_used_gb: 0.0,
         disk_total_gb: 0.0,
         disk_valid: false,
+        disks: [DiskDriveInfo {
+            letter: 'C',
+            used_gb: 0.0,
+            total_gb: 0.0,
+            pct: 0.0,
+        }; MAX_DISK_DRIVES],
+        disk_count: 0,
+        net_down_bps: 0.0,
+        net_up_bps: 0.0,
+        net_valid: false,
         uptime_secs: 0,
         valid: false,
     },
@@ -177,6 +202,14 @@ pub fn toggle_mic_mute() -> MicState {
 // --- Live Vitals (CPU % & RAM, strictly on-demand) ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DiskDriveInfo {
+    pub letter: char,
+    pub used_gb: f32,
+    pub total_gb: f32,
+    pub pct: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VitalsSnapshot {
     pub cpu_pct: f32,
     pub ram_pct: f32,
@@ -186,6 +219,11 @@ pub struct VitalsSnapshot {
     pub disk_used_gb: f32,
     pub disk_total_gb: f32,
     pub disk_valid: bool,
+    pub disks: [DiskDriveInfo; MAX_DISK_DRIVES],
+    pub disk_count: u8,
+    pub net_down_bps: f32,
+    pub net_up_bps: f32,
+    pub net_valid: bool,
     pub uptime_secs: u64,
     pub valid: bool,
 }
@@ -197,8 +235,17 @@ struct CpuSample {
     user: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetSample {
+    in_octets: u64,
+    out_octets: u64,
+    tick_ms: u64,
+}
+
 struct VitalsState {
     prev_cpu: Option<CpuSample>,
+    prev_net: Option<NetSample>,
+    disk_tick: u32,
     cached: VitalsSnapshot,
 }
 
@@ -244,12 +291,180 @@ fn compute_disk(total_bytes: u64, free_bytes: u64) -> (f32, f32, f32) {
     (pct, used_gb, total_gb)
 }
 
-fn read_disk_sample() -> Option<(f32, f32, f32)> {
-    // shortcut: reads C:\ only; upgrade to %SystemDrive% if non-C Windows installs need it
-    let mut total: u64 = 0;
-    let mut free: u64 = 0;
-    unsafe { GetDiskFreeSpaceExW(w!("C:\\"), None, Some(&mut total), Some(&mut free)) }.ok()?;
-    Some(compute_disk(total, free))
+fn enumerate_fixed_drives() -> Vec<char> {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    let mut drives: Vec<char> = Vec::new();
+    if len > 0 {
+        let slice = &buf[..len.min(buf.len())];
+        let mut start = 0usize;
+        while start < slice.len() {
+            let mut end = start;
+            while end < slice.len() && slice[end] != 0 {
+                end += 1;
+            }
+            if end == start {
+                break;
+            }
+            if end - start >= 2 {
+                if let Some(c) =
+                    char::from_u32(slice[start] as u32).map(|ch| ch.to_ascii_uppercase())
+                {
+                    if c.is_ascii_uppercase() {
+                        let root = [c as u16, b':' as u16, b'\\' as u16, 0u16];
+                        let dtype = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+                        if dtype == DRIVE_FIXED_TYPE && !drives.contains(&c) {
+                            drives.push(c);
+                        }
+                    }
+                }
+            }
+            start = end + 1;
+        }
+    }
+    if drives.is_empty() {
+        return vec!['C'];
+    }
+    drives.sort_by_key(|&c| (c != 'C', c));
+    drives.truncate(MAX_DISK_DRIVES);
+    drives
+}
+
+fn read_all_disks() -> ([DiskDriveInfo; MAX_DISK_DRIVES], u8) {
+    let mut out = [DiskDriveInfo::default(); MAX_DISK_DRIVES];
+    let mut count = 0usize;
+    for letter in enumerate_fixed_drives() {
+        if count >= MAX_DISK_DRIVES {
+            break;
+        }
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0u16];
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free)) }.is_ok()
+            && total > 0
+        {
+            let (pct, used_gb, total_gb) = compute_disk(total, free);
+            out[count] = DiskDriveInfo {
+                letter,
+                used_gb,
+                total_gb,
+                pct,
+            };
+            count += 1;
+        }
+    }
+    (out, count as u8)
+}
+
+fn compute_net_rates(prev: NetSample, curr: NetSample) -> Option<(f32, f32)> {
+    let dt_ms = curr.tick_ms.saturating_sub(prev.tick_ms);
+    if dt_ms == 0 || dt_ms > NET_MAX_DELTA_MS {
+        return None;
+    }
+    let dt_secs = dt_ms as f64 / 1000.0;
+    let down = (curr.in_octets.saturating_sub(prev.in_octets) as f64 / dt_secs) as f32;
+    let up = (curr.out_octets.saturating_sub(prev.out_octets) as f64 / dt_secs) as f32;
+    Some((
+        if down.is_finite() { down.max(0.0) } else { 0.0 },
+        if up.is_finite() { up.max(0.0) } else { 0.0 },
+    ))
+}
+
+fn read_net_sample(now_ms: u64) -> Option<NetSample> {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let res = unsafe { GetIfTable2(&mut table) };
+    if res.is_err() || table.is_null() {
+        return None;
+    }
+    let (mut hw_in, mut hw_out, mut hw_any) = (0u64, 0u64, false);
+    let (mut fb_in, mut fb_out, mut fb_any) = (0u64, 0u64, false);
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        for row in rows {
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
+                continue;
+            }
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            if (flags & 0x02) != 0 {
+                // Skip FilterInterface rows to avoid double counting.
+                continue;
+            }
+            if (flags & 0x01) != 0 {
+                // HardwareInterface
+                hw_in = hw_in.saturating_add(row.InOctets);
+                hw_out = hw_out.saturating_add(row.OutOctets);
+                hw_any = true;
+            } else {
+                fb_in = fb_in.saturating_add(row.InOctets);
+                fb_out = fb_out.saturating_add(row.OutOctets);
+                fb_any = true;
+            }
+        }
+        FreeMibTable(table as *const c_void);
+    }
+    if hw_any {
+        Some(NetSample {
+            in_octets: hw_in,
+            out_octets: hw_out,
+            tick_ms: now_ms,
+        })
+    } else if fb_any {
+        Some(NetSample {
+            in_octets: fb_in,
+            out_octets: fb_out,
+            tick_ms: now_ms,
+        })
+    } else {
+        Some(NetSample {
+            in_octets: 0,
+            out_octets: 0,
+            tick_ms: now_ms,
+        })
+    }
+}
+
+pub fn format_net_rate(bps: f32) -> String {
+    let v = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    const KB: f32 = 1024.0;
+    const MB: f32 = KB * 1024.0;
+    const GB: f32 = MB * 1024.0;
+    if v >= GB {
+        format!("{:.1} GB/s", v / GB)
+    } else if v >= 10.0 * MB {
+        format!("{:.0} MB/s", v / MB)
+    } else if v >= MB {
+        format!("{:.1} MB/s", v / MB)
+    } else if v >= 10.0 * KB {
+        format!("{:.0} KB/s", v / KB)
+    } else if v >= KB {
+        format!("{:.1} KB/s", v / KB)
+    } else {
+        format!("{:.0} B/s", v)
+    }
+}
+
+pub fn format_net_rate_short(bps: f32) -> String {
+    let v = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    const KB: f32 = 1024.0;
+    const MB: f32 = KB * 1024.0;
+    const GB: f32 = MB * 1024.0;
+    if v >= GB {
+        format!("{:.1}G", v / GB)
+    } else if v >= 10.0 * MB {
+        format!("{:.0}M", v / MB)
+    } else if v >= MB {
+        format!("{:.1}M", v / MB)
+    } else if v >= 10.0 * KB {
+        format!("{:.0}K", v / KB)
+    } else if v >= 512.0 {
+        format!("{:.1}K", v / KB)
+    } else {
+        "0K".to_string()
+    }
 }
 
 fn read_cpu_sample() -> Option<CpuSample> {
@@ -274,13 +489,39 @@ fn read_ram_sample() -> Option<(f32, f32, f32)> {
 }
 
 pub fn sample_vitals() -> VitalsSnapshot {
+    let now_ms = unsafe { GetTickCount64() };
+    let uptime_secs = now_ms / 1000;
     let cpu_sample = read_cpu_sample();
     let ram_sample = read_ram_sample();
-    let disk_sample = read_disk_sample();
-    let uptime_secs = unsafe { GetTickCount64() } / 1000;
+    let net_sample = read_net_sample(now_ms);
+
+    let refresh_disks = {
+        let mut state = VITALS.lock().unwrap_or_else(|e| e.into_inner());
+        let refresh = !state.cached.disk_valid || state.disk_tick.is_multiple_of(5);
+        state.disk_tick = state.disk_tick.wrapping_add(1);
+        refresh
+    };
+    let disk_sample = if refresh_disks {
+        Some(read_all_disks())
+    } else {
+        None
+    };
 
     let mut state = VITALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut snap = state.cached;
+    if let Some((disks, disk_count)) = disk_sample {
+        snap.disks = disks;
+        snap.disk_count = disk_count;
+        if disk_count > 0 {
+            let primary = disks[0];
+            snap.disk_pct = primary.pct;
+            snap.disk_used_gb = primary.used_gb;
+            snap.disk_total_gb = primary.total_gb;
+            snap.disk_valid = primary.total_gb > 0.0;
+        } else {
+            snap.disk_valid = false;
+        }
+    }
 
     if let Some(curr) = cpu_sample {
         if let Some(prev) = state.prev_cpu {
@@ -300,113 +541,30 @@ pub fn sample_vitals() -> VitalsSnapshot {
         snap.ram_total_gb = ram_total_gb;
     }
 
-    if let Some((disk_pct, disk_used_gb, disk_total_gb)) = disk_sample {
-        snap.disk_pct = disk_pct;
-        snap.disk_used_gb = disk_used_gb;
-        snap.disk_total_gb = disk_total_gb;
-        snap.disk_valid = disk_total_gb > 0.0;
+    if let Some(curr) = net_sample {
+        if let Some(prev) = state.prev_net {
+            if let Some((down, up)) = compute_net_rates(prev, curr) {
+                snap.net_down_bps = down;
+                snap.net_up_bps = up;
+                snap.net_valid = true;
+                state.prev_net = Some(curr);
+            } else if curr.tick_ms.saturating_sub(prev.tick_ms) > NET_MAX_DELTA_MS {
+                // Reset baseline after long pause so reopening Vitals never shows a stale spike.
+                snap.net_down_bps = 0.0;
+                snap.net_up_bps = 0.0;
+                snap.net_valid = true;
+                state.prev_net = Some(curr);
+            }
+        } else {
+            snap.net_valid = true;
+            state.prev_net = Some(curr);
+        }
     }
 
     snap.uptime_secs = uptime_secs;
     snap.valid = cpu_sample.is_some() || ram_sample.is_some() || snap.valid;
     state.cached = snap;
     snap
-}
-
-// --- Wallpaper Folder Cycler ---
-
-pub fn pick_wallpaper_folder(owner: HWND) -> Option<String> {
-    let _com = ComGuard::init();
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
-        let _ = dialog.SetTitle(w!("Choose Wallpaper Folder"));
-        if dialog.Show(owner).is_err() {
-            return None;
-        }
-        let item = dialog.GetResult().ok()?;
-        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
-        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-    }
-}
-
-fn next_wallpaper_in_list(files: &[String], current: Option<&str>) -> Option<String> {
-    if files.is_empty() {
-        return None;
-    }
-    if let Some(cur) = current {
-        if let Some(idx) = files.iter().position(|f| f.eq_ignore_ascii_case(cur)) {
-            return Some(files[(idx + 1) % files.len()].clone());
-        }
-    }
-    Some(files[0].clone())
-}
-
-fn list_wallpapers_in_dir(dir: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_img = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "png" | "bmp" | "webp"
-                )
-            })
-            .unwrap_or(false);
-        if is_img {
-            files.push(path.to_string_lossy().into_owned());
-        }
-    }
-    files.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
-    files
-}
-
-fn current_wallpaper_path() -> Option<String> {
-    let mut buf = [0u16; 520];
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-    };
-    if !ok {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let path = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-    if path.is_empty() { None } else { Some(path) }
-}
-
-pub fn cycle_wallpaper_in_dir(dir: &str) -> Option<String> {
-    let files = list_wallpapers_in_dir(dir);
-    let next = next_wallpaper_in_list(&files, current_wallpaper_path().as_deref())?;
-    let mut wide: Vec<u16> = next.encode_utf16().chain(std::iter::once(0)).collect();
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_mut_ptr() as *mut core::ffi::c_void),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        )
-        .is_ok()
-    };
-    if ok { Some(next) } else { None }
 }
 
 // --- Active Call Detection (Core Audio capture sessions) ---
@@ -496,6 +654,410 @@ pub fn detect_active_call() -> Option<(&'static str, String)> {
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
     find_active_capture_call_on_role(&enumerator, eCommunications)
         .or_else(|| find_active_capture_call_on_role(&enumerator, eConsole))
+}
+
+struct FindCallWindowCtx<'a> {
+    target_exe: &'a str,
+    target_app: Option<&'static str>,
+    exact: Option<HWND>,
+    fallback: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_call_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindCallWindowCtx<'_>);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut buf = [0u16; 2];
+    if GetWindowTextW(hwnd, &mut buf) == 0 {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let Some(path) = process_image_path(pid) else {
+        return BOOL(1);
+    };
+    if !ctx.target_exe.is_empty() && path.eq_ignore_ascii_case(ctx.target_exe) {
+        ctx.exact = Some(hwnd);
+        return BOOL(0);
+    }
+    if ctx.fallback.is_none() {
+        if let Some(app) = ctx.target_app {
+            if classify_call_app(&path) == Some(app) {
+                ctx.fallback = Some(hwnd);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+/// Restores and focuses the visible top-level window for the given call app.
+pub fn focus_call_window(exe_path: &str) -> bool {
+    let mut ctx = FindCallWindowCtx {
+        target_exe: exe_path,
+        target_app: classify_call_app(exe_path),
+        exact: None,
+        fallback: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_call_window_proc),
+            LPARAM(&mut ctx as *mut FindCallWindowCtx<'_> as isize),
+        );
+    }
+    let Some(hwnd) = ctx.exact.or(ctx.fallback) else {
+        return false;
+    };
+    crate::activate::activate(hwnd);
+    true
+}
+
+// --- Quick Timer (pure state & formatting) ---
+
+const MAX_TIMER_MS: u64 = 99 * 60_000 + 59_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerStatus {
+    Idle,
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickTimer {
+    status: TimerStatus,
+    duration_ms: u64,
+    remaining_ms: u64,
+    end_ms: u64,
+}
+
+impl Default for QuickTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickTimer {
+    pub const fn new() -> Self {
+        Self {
+            status: TimerStatus::Idle,
+            duration_ms: 0,
+            remaining_ms: 0,
+            end_ms: 0,
+        }
+    }
+
+    pub fn start_minutes(&mut self, mins: u32, now_ms: u64) {
+        let dur = (mins as u64).saturating_mul(60_000).clamp(60_000, MAX_TIMER_MS);
+        self.status = TimerStatus::Running;
+        self.duration_ms = dur;
+        self.remaining_ms = dur;
+        self.end_ms = now_ms.saturating_add(dur);
+    }
+
+    pub fn add_minute(&mut self, now_ms: u64) {
+        match self.status {
+            TimerStatus::Idle => self.start_minutes(1, now_ms),
+            TimerStatus::Running => {
+                let rem = self.remaining_ms(now_ms);
+                let next_rem = rem.saturating_add(60_000).min(MAX_TIMER_MS);
+                self.remaining_ms = next_rem;
+                self.end_ms = now_ms.saturating_add(next_rem);
+                self.duration_ms = self.duration_ms.saturating_add(60_000).max(next_rem).min(MAX_TIMER_MS);
+            }
+            TimerStatus::Paused => {
+                let next_rem = self.remaining_ms.saturating_add(60_000).min(MAX_TIMER_MS);
+                self.remaining_ms = next_rem;
+                self.duration_ms = self.duration_ms.saturating_add(60_000).max(next_rem).min(MAX_TIMER_MS);
+            }
+        }
+    }
+
+    pub fn toggle_pause(&mut self, now_ms: u64) {
+        match self.status {
+            TimerStatus::Idle => self.start_minutes(5, now_ms),
+            TimerStatus::Running => {
+                let rem = self.remaining_ms(now_ms);
+                if rem == 0 {
+                    self.reset();
+                } else {
+                    self.remaining_ms = rem;
+                    self.status = TimerStatus::Paused;
+                }
+            }
+            TimerStatus::Paused => {
+                if self.remaining_ms == 0 {
+                    self.reset();
+                } else {
+                    self.end_ms = now_ms.saturating_add(self.remaining_ms);
+                    self.status = TimerStatus::Running;
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns `true` once when a running timer finishes, resetting cleanly to `Idle`.
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.status == TimerStatus::Running && now_ms >= self.end_ms {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn status(&self) -> TimerStatus {
+        self.status
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == TimerStatus::Running
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status != TimerStatus::Idle
+    }
+
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        match self.status {
+            TimerStatus::Idle => 0,
+            TimerStatus::Running => self.end_ms.saturating_sub(now_ms),
+            TimerStatus::Paused => self.remaining_ms,
+        }
+    }
+
+    pub fn progress(&self, now_ms: u64) -> f32 {
+        if self.duration_ms == 0 || !self.is_active() {
+            return 0.0;
+        }
+        (self.remaining_ms(now_ms) as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+    }
+}
+
+pub fn format_countdown(ms: u64) -> String {
+    if ms == 0 {
+        return "0:00".to_string();
+    }
+    let total_secs = ms.saturating_add(999) / 1000;
+    if total_secs >= 3600 {
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        let m = total_secs / 60;
+        let s = total_secs % 60;
+        format!("{m}:{s:02}")
+    }
+}
+
+pub fn play_timer_chime() {
+    unsafe {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+// --- Drag-and-Drop File Shelf (in-memory paths & metadata only) ---
+
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+pub const MAX_SHELF_ITEMS: usize = 8;
+
+pub fn enable_drop_target(hwnd: HWND) {
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
+    }
+}
+
+const MAX_DROP_FILES: usize = 64;
+const MAX_DROP_PATH_LEN: usize = 32_768;
+
+pub fn extract_drop_files(wparam: WPARAM) -> Vec<String> {
+    let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+    let mut paths = Vec::new();
+    unsafe {
+        let count = (DragQueryFileW(hdrop, u32::MAX, None) as usize).min(MAX_DROP_FILES);
+        paths.reserve(count);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i as u32, None) as usize;
+            if len == 0 || len > MAX_DROP_PATH_LEN {
+                continue;
+            }
+            let mut buf = vec![0u16; len + 1];
+            let copied = DragQueryFileW(hdrop, i as u32, Some(&mut buf)) as usize;
+            if copied > 0 {
+                paths.push(String::from_utf16_lossy(&buf[..copied.min(buf.len())]));
+            }
+        }
+        DragFinish(hdrop);
+    }
+    paths
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct FileShelf {
+    items: Vec<ShelfItem>,
+}
+
+impl FileShelf {
+    pub const fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    pub fn add_paths(&mut self, paths: &[String]) -> usize {
+        let mut added = 0usize;
+        for raw in paths {
+            if self.items.len() >= MAX_SHELF_ITEMS {
+                break;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.items.iter().any(|it| it.path.eq_ignore_ascii_case(trimmed)) {
+                continue;
+            }
+            let meta = std::fs::metadata(trimmed).ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size_bytes = meta.and_then(|m| if m.is_file() { Some(m.len()) } else { None });
+            let name = std::path::Path::new(trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(trimmed)
+                .to_string();
+            self.items.push(ShelfItem {
+                path: trimmed.to_string(),
+                name,
+                is_dir,
+                size_bytes,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    pub fn items(&self) -> &[ShelfItem] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn remove(&mut self, idx: usize) -> bool {
+        if idx < self.items.len() {
+            self.items.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn build_cf_hdrop_bytes(paths: &[&str]) -> Option<Vec<u8>> {
+    let mut wide_list: Vec<u16> = Vec::new();
+    let mut any = false;
+    for raw in paths {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        any = true;
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    if !any {
+        return None;
+    }
+    wide_list.push(0);
+
+    let header = DROPFILES {
+        pFiles: size_of::<DROPFILES>() as u32,
+        pt: POINT::default(),
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts(&header as *const DROPFILES as *const u8, size_of::<DROPFILES>())
+    };
+    let mut out = Vec::with_capacity(header_bytes.len() + wide_list.len() * size_of::<u16>());
+    out.extend_from_slice(header_bytes);
+    for unit in wide_list {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    Some(out)
+}
+
+// shortcut: v1 copies as CF_HDROP on click; upgrade to COM DoDragDrop only if drag-out is requested
+pub fn copy_files_to_clipboard(owner: HWND, paths: &[&str]) -> bool {
+    let Some(payload) = build_cf_hdrop_bytes(paths) else {
+        return false;
+    };
+    unsafe {
+        if OpenClipboard(owner).is_err() {
+            return false;
+        }
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, payload.len()) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(HGLOBAL(hmem.0));
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(HGLOBAL(hmem.0));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
 }
 
 // --- Desktop Video Player Fallback (VLC, mpv, MPC, PotPlayer, WMP) ---
@@ -827,18 +1389,133 @@ mod tests {
     }
 
     #[test]
-    fn next_wallpaper_in_list_cycles_and_wraps() {
-        assert_eq!(next_wallpaper_in_list(&[], None), None);
-        let list = vec![
-            r"C:\Walls\a.png".to_string(),
-            r"C:\Walls\b.jpg".to_string(),
-            r"C:\Walls\c.webp".to_string(),
+    fn quick_timer_lifecycle_and_cap() {
+        let mut t = QuickTimer::new();
+        assert_eq!(t.status(), TimerStatus::Idle);
+        assert!(!t.is_active());
+        assert!(!t.is_running());
+        assert_eq!(t.remaining_ms(1000), 0);
+        assert_eq!(t.progress(1000), 0.0);
+        assert!(!t.tick(1000));
+
+        t.start_minutes(5, 1000);
+        assert_eq!(t.status(), TimerStatus::Running);
+        assert!(t.is_running());
+        assert_eq!(t.remaining_ms(1000), 300_000);
+        assert_eq!(t.remaining_ms(61_000), 240_000);
+        assert!((t.progress(151_000) - 0.5).abs() < 1e-4);
+
+        t.add_minute(61_000);
+        assert_eq!(t.remaining_ms(61_000), 300_000);
+
+        t.toggle_pause(121_000);
+        assert_eq!(t.status(), TimerStatus::Paused);
+        assert!(t.is_active());
+        assert!(!t.is_running());
+        assert_eq!(t.remaining_ms(999_000), 240_000);
+        assert!(!t.tick(999_000));
+
+        t.add_minute(999_000);
+        assert_eq!(t.remaining_ms(999_000), 300_000);
+
+        t.toggle_pause(1_000_000);
+        assert_eq!(t.status(), TimerStatus::Running);
+        assert!(!t.tick(1_299_999));
+        assert!(t.tick(1_300_000));
+        assert_eq!(t.status(), TimerStatus::Idle);
+        assert!(!t.tick(1_300_001));
+
+        // +1m from Idle starts a 1-minute running timer
+        t.add_minute(500);
+        assert_eq!(t.status(), TimerStatus::Running);
+        assert_eq!(t.remaining_ms(500), 60_000);
+
+        // toggle_pause from Idle starts 5m
+        t.reset();
+        t.toggle_pause(500);
+        assert_eq!(t.status(), TimerStatus::Running);
+        assert_eq!(t.remaining_ms(500), 300_000);
+
+        // Cap at MAX_TIMER_MS
+        t.start_minutes(200, 0);
+        assert_eq!(t.remaining_ms(0), MAX_TIMER_MS);
+        t.add_minute(0);
+        assert_eq!(t.remaining_ms(0), MAX_TIMER_MS);
+    }
+
+    #[test]
+    fn format_countdown_cases() {
+        assert_eq!(format_countdown(0), "0:00");
+        assert_eq!(format_countdown(1), "0:01");
+        assert_eq!(format_countdown(999), "0:01");
+        assert_eq!(format_countdown(1000), "0:01");
+        assert_eq!(format_countdown(1001), "0:02");
+        assert_eq!(format_countdown(60_000), "1:00");
+        assert_eq!(format_countdown(300_000), "5:00");
+        assert_eq!(format_countdown(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn file_shelf_dedup_cap_remove_and_size_format() {
+        let mut shelf = FileShelf::new();
+        assert!(shelf.is_empty());
+        assert_eq!(shelf.add_paths(&["".to_string(), "   ".to_string()]), 0);
+
+        let batch = vec![
+            r"C:\Tmp\Report.pdf".to_string(),
+            r"c:\tmp\report.pdf".to_string(),
+            r"C:\Tmp\Notes.txt".to_string(),
         ];
-        assert_eq!(next_wallpaper_in_list(&list, None), Some(list[0].clone()));
-        assert_eq!(next_wallpaper_in_list(&list, Some(r"C:\Other\x.png")), Some(list[0].clone()));
-        assert_eq!(next_wallpaper_in_list(&list, Some(r"c:\walls\a.png")), Some(list[1].clone()));
-        assert_eq!(next_wallpaper_in_list(&list, Some(r"C:\Walls\b.jpg")), Some(list[2].clone()));
-        assert_eq!(next_wallpaper_in_list(&list, Some(r"C:\Walls\c.webp")), Some(list[0].clone()));
+        assert_eq!(shelf.add_paths(&batch), 2);
+        assert_eq!(shelf.len(), 2);
+        assert_eq!(shelf.items()[0].name, "Report.pdf");
+
+        let extra: Vec<String> = (0..10).map(|i| format!(r"C:\Tmp\f{i}.bin")).collect();
+        assert_eq!(shelf.add_paths(&extra), MAX_SHELF_ITEMS - 2);
+        assert_eq!(shelf.len(), MAX_SHELF_ITEMS);
+
+        assert!(!shelf.remove(99));
+        assert!(shelf.remove(0));
+        assert_eq!(shelf.len(), MAX_SHELF_ITEMS - 1);
+        assert_eq!(shelf.items()[0].name, "Notes.txt");
+
+        shelf.clear();
+        assert!(shelf.is_empty());
+
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2 KB");
+        assert_eq!(format_file_size(5 * 1024 * 1024 / 2), "2.5 MB");
+        assert_eq!(format_file_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    }
+
+    #[test]
+    fn build_cf_hdrop_bytes_header_and_double_null() {
+        assert!(build_cf_hdrop_bytes(&[]).is_none());
+        assert!(build_cf_hdrop_bytes(&["", "   "]).is_none());
+
+        let buf = build_cf_hdrop_bytes(&[r"C:\a.txt", r"D:\dir\b.png"]).expect("hdrop buffer");
+        let hdr_len = size_of::<DROPFILES>();
+        assert_eq!(hdr_len, 20);
+        let p_files = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let f_nc = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let f_wide = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        assert_eq!(p_files, 20);
+        assert_eq!(f_nc, 0);
+        assert_eq!(f_wide, 1);
+
+        let u16s: Vec<u16> = buf[hdr_len..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let mut expected: Vec<u16> = Vec::new();
+        expected.extend(r"C:\a.txt".encode_utf16());
+        expected.push(0);
+        expected.extend(r"D:\dir\b.png".encode_utf16());
+        expected.push(0);
+        expected.push(0);
+        assert_eq!(u16s, expected);
     }
 
     #[test]
@@ -848,5 +1525,62 @@ mod tests {
             dwHighDateTime: 0x0000_0002,
         };
         assert_eq!(filetime_to_u64(ft), 0x0000_0002_1234_5678);
+    }
+
+    #[test]
+    fn net_rate_delta_and_stale_reset() {
+        let prev = NetSample {
+            in_octets: 1000,
+            out_octets: 2000,
+            tick_ms: 10_000,
+        };
+        let curr = NetSample {
+            in_octets: 3000,
+            out_octets: 2500,
+            tick_ms: 11_000,
+        };
+        let (down, up) = compute_net_rates(prev, curr).unwrap();
+        assert!((down - 2000.0).abs() < 1e-3);
+        assert!((up - 500.0).abs() < 1e-3);
+
+        // Zero delta returns None
+        assert_eq!(compute_net_rates(prev, prev), None);
+
+        // Stale delta (> NET_MAX_DELTA_MS) returns None so caller resets baseline
+        let stale = NetSample {
+            in_octets: 999_999,
+            out_octets: 999_999,
+            tick_ms: 10_000 + NET_MAX_DELTA_MS + 1,
+        };
+        assert_eq!(compute_net_rates(prev, stale), None);
+
+        // Counter wrap / decrease saturates cleanly to 0
+        let wrap = NetSample {
+            in_octets: 100,
+            out_octets: 200,
+            tick_ms: 11_000,
+        };
+        assert_eq!(compute_net_rates(prev, wrap), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn format_net_rate_and_short_cases() {
+        assert_eq!(format_net_rate(0.0), "0 B/s");
+        assert_eq!(format_net_rate(420.0), "420 B/s");
+        assert_eq!(format_net_rate(1.4 * 1024.0), "1.4 KB/s");
+        assert_eq!(format_net_rate(48.0 * 1024.0), "48 KB/s");
+        assert_eq!(format_net_rate(2.4 * 1024.0 * 1024.0), "2.4 MB/s");
+        assert_eq!(format_net_rate(12.0 * 1024.0 * 1024.0), "12 MB/s");
+        assert_eq!(format_net_rate(1.1 * 1024.0 * 1024.0 * 1024.0), "1.1 GB/s");
+        assert_eq!(format_net_rate(-50.0), "0 B/s");
+        assert_eq!(format_net_rate(f32::NAN), "0 B/s");
+
+        assert_eq!(format_net_rate_short(0.0), "0K");
+        assert_eq!(format_net_rate_short(400.0), "0K");
+        assert_eq!(format_net_rate_short(4.2 * 1024.0), "4.2K");
+        assert_eq!(format_net_rate_short(420.0 * 1024.0), "420K");
+        assert_eq!(format_net_rate_short(2.4 * 1024.0 * 1024.0), "2.4M");
+        assert_eq!(format_net_rate_short(45.0 * 1024.0 * 1024.0), "45M");
+        assert_eq!(format_net_rate_short(1.1 * 1024.0 * 1024.0 * 1024.0), "1.1G");
     }
 }

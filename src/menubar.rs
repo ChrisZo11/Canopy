@@ -36,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
     HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_SHOWNA, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -215,17 +215,15 @@ pub fn init(cfg: &Config, core_hwnd: HWND) -> Result<(), String> {
 }
 
 pub fn destroy() {
-    let hwnd = MENUBAR.with(|m| m.borrow().as_ref().map(|s| s.win.hwnd));
-    if let Some(h) = hwnd {
+    let state = MENUBAR.with(|m| m.borrow_mut().take());
+    if let Some(s) = state {
         unsafe {
-            let _ = KillTimer(h, TIMER_CLOCK);
-            let _ = KillTimer(h, TIMER_BATTERY);
+            let _ = KillTimer(s.win.hwnd, TIMER_CLOCK);
+            let _ = KillTimer(s.win.hwnd, TIMER_BATTERY);
         }
-        taskbar::unregister_appbar(h);
+        taskbar::unregister_appbar(s.win.hwnd);
+        drop(s);
     }
-    MENUBAR.with(|m| {
-        *m.borrow_mut() = None;
-    });
 }
 
 pub fn reregister_appbar() {
@@ -311,6 +309,28 @@ pub fn on_theme_changed() {
             }
         }
     });
+}
+
+pub fn on_display_changed() {
+    let hwnd = MENUBAR.with(|m| {
+        let Ok(mut guard) = m.try_borrow_mut() else {
+            return None;
+        };
+        let s = guard.as_mut()?;
+        let (mon_left, mon_top, mon_w, mon_h, scale) = primary_monitor_info();
+        s.mon_left = mon_left;
+        s.mon_top = mon_top;
+        s.mon_w = mon_w;
+        s.mon_h = mon_h;
+        s.scale = scale;
+        s.bar_h = dip(s.cfg.menu_bar.height.max(20) as f32, scale);
+        s.wallpaper_top_dark = theme::wallpaper_top_is_dark(mon_w, mon_h);
+        s.render();
+        Some(s.win.hwnd)
+    });
+    if hwnd.is_some() {
+        update_appbar_pos();
+    }
 }
 
 pub fn on_wallpaper_changed() {
@@ -1832,6 +1852,10 @@ unsafe extern "system" fn menubar_wndproc(
                     }
                 }
             }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            on_display_changed();
             LRESULT(0)
         }
         WM_APP_APPBAR => {

@@ -1,6 +1,6 @@
 [package]
 name = "canopy"
-version = "0.5.0"
+version = "0.5.5"
 edition = "2021"
 description = "Canopy — a lightweight, native clear-glass desktop overlay for Windows 11, written in Rust on Win32"
 license = "MIT"
@@ -46,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",

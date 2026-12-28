@@ -24,7 +24,7 @@ One small native app. Nothing to install alongside it.
 - **Dock**: magnifies on hover, shows pinned and running apps, drag to reorder or unpin.
 - **Notch**: hover the top of the screen for music controls, lyrics and volume/brightness popups.
 - **Menu bar**: shows the active app, clock, Wi-Fi, battery and the system tray.
-- **Control Center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and media controls.
+- **Control Center**: Wi-Fi, Bluetooth, dark mode, power mode, brightness and volume.
 - **Spotlight** (<kbd>Alt</kbd>+<kbd>Space</kbd>): open apps and settings, do quick math.
 - **App switcher** (<kbd>Alt</kbd>+<kbd>Tab</kbd>): switch by app, <kbd>Alt</kbd>+<kbd>`</kbd> cycles its windows.
 - **Safe to try**: doesn't modify `explorer.exe`. Your taskbar comes back when Canopy closes or crashes.
